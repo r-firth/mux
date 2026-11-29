@@ -112,6 +112,9 @@ enum Command {
     ForwardPort,
     ForwardedPorts,
     StopAllPortForwards,
+    CopyMobilePwaLink,
+    CopyServerAuthToken,
+    ServerStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -517,6 +520,23 @@ impl MuxApp {
                 } else {
                     self.backend.send(CommandMessage::StopAllPortForwards);
                 }
+                return;
+            }
+            Command::CopyMobilePwaLink => {
+                if let Err(error) = self.copy_mobile_pwa_link(cx) {
+                    self.say_in_strip(format!("{error:#}"), true, cx);
+                }
+                return;
+            }
+            Command::CopyServerAuthToken => {
+                if let Err(error) = self.copy_server_auth_token(cx) {
+                    self.say_in_strip(format!("{error:#}"), true, cx);
+                }
+                return;
+            }
+            Command::ServerStatus => {
+                let summary = self.server_status_summary();
+                self.say_in_strip(summary, false, cx);
                 return;
             }
         };
@@ -1034,7 +1054,7 @@ impl MuxApp {
     /// What mux can do, each with the keys that do it and other words it
     /// answers to. Some say what they will do to the pane or tab on screen.
     #[allow(clippy::too_many_lines)] // One entry per command.
-    fn palette_commands(&self) -> [(Command, &'static str, &'static str, &'static str); 41] {
+    fn palette_commands(&self) -> [(Command, &'static str, &'static str, &'static str); 44] {
         let zoomed = self.active_tab_zoomed();
         let agent_here = self
             .active_agent_pane()
@@ -1255,7 +1275,25 @@ impl MuxApp {
                 Command::Settings,
                 "⌘,",
                 "settings",
-                "preferences agents config",
+                "preferences agents config server tailnet",
+            ),
+            (
+                Command::CopyMobilePwaLink,
+                "",
+                "copy mobile pwa link",
+                "pwa android mobile web url tailnet share token",
+            ),
+            (
+                Command::CopyServerAuthToken,
+                "",
+                "copy server auth token",
+                "server token bearer secret tailnet pwa auth",
+            ),
+            (
+                Command::ServerStatus,
+                "",
+                "server status",
+                "tailnet server daemon listen tcp web pwa port status",
             ),
             (
                 Command::BiggerText,

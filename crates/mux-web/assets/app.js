@@ -733,6 +733,23 @@
   }
 
   // ---- Rendering: Ports ----
+  function resolvePortUrl(item) {
+    const raw = item.url || "";
+    const isWildcard =
+      item.bind_addr === "0.0.0.0" ||
+      item.bind_addr === "::" ||
+      item.bind_addr === "*" ||
+      item.bind_addr === "";
+    if (isWildcard && window.location && window.location.hostname) {
+      const host =
+        window.location.hostname.includes(":") && !window.location.hostname.startsWith("[")
+          ? `[${window.location.hostname}]`
+          : window.location.hostname;
+      return `http://${host}:${item.port}`;
+    }
+    return raw;
+  }
+
   function renderPorts() {
     dom.portsList.innerHTML = "";
     if (!state.ports || state.ports.length === 0) {
@@ -744,6 +761,7 @@
     }
 
     for (const item of state.ports) {
+      const portUrl = resolvePortUrl(item);
       const card = document.createElement("article");
       card.className = "slab-card port-row";
 
@@ -780,18 +798,18 @@
       copyBtn.addEventListener("click", async () => {
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
-            await navigator.clipboard.writeText(item.url);
-            showToast(`Copied ${item.url}`);
+            await navigator.clipboard.writeText(portUrl);
+            showToast(`Copied ${portUrl}`);
           } else {
-            showToast(item.url);
+            showToast(portUrl);
           }
         } catch (_) {
-          showToast(item.url);
+          showToast(portUrl);
         }
       });
       actions.appendChild(copyBtn);
 
-      const safePortUrl = safeHttpUrl(item.url);
+      const safePortUrl = safeHttpUrl(portUrl);
       if (safePortUrl) {
         const openLink = document.createElement("a");
         openLink.className = "btn-mini accent";
@@ -922,9 +940,6 @@
 
     ws.addEventListener("open", () => {
       state.wsRetryMs = 500;
-      if (state.authRequired && state.token) {
-        sendWs({ type: "auth", token: state.token });
-      }
       clearInterval(state.pingTimer);
       state.pingTimer = setInterval(() => {
         sendWs({ type: "ping", ts: Date.now() });

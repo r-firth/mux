@@ -34,6 +34,17 @@ struct TunnelHandle {
 }
 
 impl TunnelHandle {
+    /// Gracefully close the tunnel: stop reading, and drop `writer_tx` without
+    /// aborting `writer_task` so any already-queued bytes are flushed and the
+    /// TCP write half shuts down cleanly (avoiding truncating `Connection: close`
+    /// responses).
+    fn close_gracefully(self) {
+        if let Some(reader) = self.reader_task {
+            reader.abort();
+        }
+        drop(self.writer_tx);
+    }
+
     fn abort(self) {
         if let Some(reader) = self.reader_task {
             reader.abort();
@@ -154,7 +165,7 @@ impl TunnelManager {
     /// Close an open tunnel if present (idempotent if the remote peer already closed).
     pub fn close_tunnel(&self, tunnel_id: u64) {
         if let Some(handle) = self.active.lock().remove(&tunnel_id) {
-            handle.abort();
+            handle.close_gracefully();
         }
     }
 
@@ -348,7 +359,9 @@ async fn register_tunnel(
             }
         };
         if let Some(handle) = active_for_reader.lock().remove(&tunnel_id) {
-            handle.writer_task.abort();
+            // Drop `writer_tx` without aborting `writer_task` so any queued
+            // outbound bytes flush and call `write_half.shutdown()` cleanly.
+            drop(handle.writer_tx);
         }
         let _ = events_tx
             .send(ServerEvent::TunnelClosed { tunnel_id, reason })
@@ -485,5 +498,41 @@ mod tests {
         // Dropping TunnelManager must immediately unbind the reverse listener.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(TcpStream::connect(("127.0.0.1", bound_port)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn close_tunnel_flushes_queued_bytes_before_shutdown() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut manager = TunnelManager::new(tx);
+        let port = manager
+            .start_reverse_forward(9, "127.0.0.1", 0)
+            .await
+            .expect("start reverse");
+
+        let mut peer = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect peer");
+        let opened = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened event");
+        let ServerEvent::TunnelOpened { tunnel_id, .. } = opened else {
+            panic!("expected TunnelOpened, got {opened:?}");
+        };
+
+        let payload = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nMUX_REVERSE_OK".to_vec();
+        manager
+            .send_data(tunnel_id, payload.clone())
+            .await
+            .expect("queue payload");
+        // Immediately close the tunnel right after queuing the response.
+        manager.close_tunnel(tunnel_id);
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut received))
+            .await
+            .expect("read timeout")
+            .expect("read to EOF");
+        assert_eq!(received, payload);
     }
 }

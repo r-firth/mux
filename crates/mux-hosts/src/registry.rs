@@ -15,7 +15,10 @@ use crate::ssh_compat::{
 };
 
 /// Default TCP port used by `muxd` for direct Mux and Tailscale transports.
-pub const DEFAULT_MUX_PORT: u16 = 7878;
+pub const DEFAULT_MUX_PORT: u16 = 4800;
+
+/// Default HTTP + WebSocket port used by `muxd` for the embedded Mobile PWA gateway.
+pub const DEFAULT_WEB_PORT: u16 = 4801;
 
 /// File name persisted inside `state_dir`.
 pub const HOSTS_FILE_NAME: &str = "hosts.json";
@@ -380,8 +383,8 @@ impl HostRegistry {
 ///
 /// Supported forms:
 /// - `ssh://[user@]host[:port]`
-/// - `mux://host[:port]` (defaults to port `7878`)
-/// - `tailscale://host[:port]` (defaults to port `7878`)
+/// - `mux://host[:port]` (defaults to port `4800`)
+/// - `tailscale://host[:port]` (defaults to port `4800`)
 /// - Bare host/alias strings: `host`, `user@host`, `host:port`, `user@host:port`, `[ipv6]:port`
 pub fn parse_endpoint(input: &str) -> Result<HostEndpoint, HostError> {
     reject_control_chars(input, "host URI")?;

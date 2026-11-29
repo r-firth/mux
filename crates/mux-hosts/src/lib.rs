@@ -15,8 +15,8 @@ pub use catalog::{
     CatalogHost, HostCatalog, HostProbeState, TailscaleMetadata, sort_catalog_hosts,
 };
 pub use registry::{
-    DEFAULT_MUX_PORT, HOSTS_FILE_NAME, HostEndpoint, HostEntry, HostRegistry, HostSource,
-    INK_COUNT, parse_endpoint, parse_host_uri,
+    DEFAULT_MUX_PORT, DEFAULT_WEB_PORT, HOSTS_FILE_NAME, HostEndpoint, HostEntry, HostRegistry,
+    HostSource, INK_COUNT, parse_endpoint, parse_host_uri,
 };
 pub use ssh_compat::{
     CONTROL_DIR_NAME, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_CONTROL_PERSIST_SECS,

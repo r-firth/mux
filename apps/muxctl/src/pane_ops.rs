@@ -207,6 +207,17 @@ pub async fn run_split(
     Ok(())
 }
 
+fn flush_stdout_slice(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    out.write_all(bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
 /// Execute `muxctl run <session> [--pane <id>] [--wait] [--timeout-secs <n>] -- <command...>`.
 pub async fn run_command(
     client: &mut Client,
@@ -225,12 +236,10 @@ pub async fn run_command(
     let session_id = attachment.session.id;
     let pane_id = resolve_pane_id(&attachment, pane)?;
 
-    let mut payload = command_line.as_bytes().to_vec();
-    payload.push(b'\r');
-    client.write_input(pane_id, payload).await?;
-
     if !wait {
-        // Flush unacknowledged WriteInput through the daemon before returning.
+        let mut payload = command_line.as_bytes().to_vec();
+        payload.push(b'\r');
+        client.write_input(pane_id, payload).await?;
         client.health().await?;
         return Ok(RunOutput {
             session_id,
@@ -244,8 +253,18 @@ pub async fn run_command(
         });
     }
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    // Wrap the command with a unique completion sentinel so shell builtins
+    // (`echo`, `pwd`, `true`) and sub-poll fast commands finish reliably even
+    // when `tcgetpgrp` polling never observes a foreground child process.
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let sentinel_prefix = format!("__MUX_DONE_{nonce}:");
+    let wrapped = format!("{command_line}; printf '\\n{sentinel_prefix}%d__\\n' $?\r");
+    let started = tokio::time::Instant::now();
+    client.write_input(pane_id, wrapped.into_bytes()).await?;
+
+    let deadline = started + Duration::from_secs(timeout_secs);
     let mut collected = Vec::new();
+    let mut streamed_up_to = 0_usize;
     loop {
         match tokio::time::timeout_at(deadline, client.next_event()).await {
             Ok(Ok(ServerEvent::PaneOutput {
@@ -253,43 +272,48 @@ pub async fn run_command(
                 bytes,
                 ..
             })) if event_pane == pane_id => {
-                if stream_output {
-                    let stdout = std::io::stdout();
-                    let mut out = stdout.lock();
-                    out.write_all(&bytes)?;
-                    out.flush()?;
-                }
                 collected.extend_from_slice(&bytes);
-            }
-            Ok(Ok(ServerEvent::PaneCommandFinished {
-                pane_id: event_pane,
-                program,
-                seconds,
-                ..
-            })) if event_pane == pane_id => {
-                return Ok(RunOutput {
-                    session_id,
-                    pane_id,
-                    command: command_line,
-                    waited: true,
-                    program: Some(program),
-                    seconds: Some(seconds),
-                    exit: None,
-                    output: Some(String::from_utf8_lossy(&collected).into_owned()),
-                });
+                if let Some((exit_code, cleaned)) = extract_sentinel(&collected, &sentinel_prefix) {
+                    if stream_output && cleaned.len() > streamed_up_to {
+                        flush_stdout_slice(&cleaned.as_bytes()[streamed_up_to..])?;
+                    }
+                    return Ok(RunOutput {
+                        session_id,
+                        pane_id,
+                        command: command_line,
+                        waited: true,
+                        program: None,
+                        seconds: Some(started.elapsed().as_secs()),
+                        exit: Some(ProcessExit {
+                            code: Some(exit_code),
+                            success: exit_code == 0,
+                        }),
+                        output: Some(cleaned),
+                    });
+                }
+                if stream_output {
+                    let safe_end = collected.len().saturating_sub(sentinel_prefix.len() + 24);
+                    if safe_end > streamed_up_to {
+                        flush_stdout_slice(&collected[streamed_up_to..safe_end])?;
+                        streamed_up_to = safe_end;
+                    }
+                }
             }
             Ok(Ok(ServerEvent::PaneExited {
                 pane_id: event_pane,
                 status,
                 ..
             })) if event_pane == pane_id => {
+                if stream_output && collected.len() > streamed_up_to {
+                    flush_stdout_slice(&collected[streamed_up_to..])?;
+                }
                 return Ok(RunOutput {
                     session_id,
                     pane_id,
                     command: command_line,
                     waited: true,
                     program: None,
-                    seconds: None,
+                    seconds: Some(started.elapsed().as_secs()),
                     exit: Some(status),
                     output: Some(String::from_utf8_lossy(&collected).into_owned()),
                 });
@@ -304,6 +328,44 @@ pub async fn run_command(
             Err(_) => bail!("command did not finish within {timeout_secs}s"),
         }
     }
+}
+
+/// Scan `collected` for a completed sentinel `<prefix><digits>__` (ignoring
+/// echoed `printf '...:%d__'` literals where `%d` is not digits). Returns the
+/// parsed exit code and the output with the sentinel line stripped.
+fn extract_sentinel(collected: &[u8], prefix: &str) -> Option<(u32, String)> {
+    let text = String::from_utf8_lossy(collected);
+    let mut search_from = 0_usize;
+    while let Some(rel_idx) = text[search_from..].find(prefix) {
+        let start = search_from + rel_idx;
+        let after_prefix = &text[start + prefix.len()..];
+        let digit_len = after_prefix.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len > 0 && after_prefix[digit_len..].starts_with("__") {
+            let code = after_prefix[..digit_len].parse::<u32>().ok()?;
+            let marker_end = start + prefix.len() + digit_len + 2;
+            // Strip any surrounding newline(s) belonging to the sentinel line.
+            let line_start = if text[..start].ends_with("\r\n") {
+                start - 2
+            } else if text[..start].ends_with('\n') {
+                start - 1
+            } else {
+                start
+            };
+            let line_end = if text[marker_end..].starts_with("\r\n") {
+                marker_end + 2
+            } else if text[marker_end..].starts_with('\n') {
+                marker_end + 1
+            } else {
+                marker_end
+            };
+            let mut cleaned = String::with_capacity(text.len());
+            cleaned.push_str(&text[..line_start]);
+            cleaned.push_str(&text[line_end..]);
+            return Some((code, cleaned));
+        }
+        search_from = start + prefix.len();
+    }
+    None
 }
 
 pub async fn run_command_cli(
@@ -533,30 +595,27 @@ mod tests {
                 panic!("expected WriteInput");
             };
             assert_eq!(pane_id, pane1);
-            assert_eq!(bytes, b"echo hi\r");
-
-            write_frame(
-                &mut server_stream,
-                &ServerMessage::Event(ServerEvent::PaneOutput {
-                    session_id,
-                    pane_id: pane1,
-                    sequence: 1,
-                    bytes: b"hi\r\n".to_vec(),
-                }),
-            )
-            .await
-            .expect("write output");
-            write_frame(
-                &mut server_stream,
-                &ServerMessage::Event(ServerEvent::PaneCommandFinished {
-                    session_id,
-                    pane_id: pane1,
-                    program: "echo".to_owned(),
-                    seconds: 0,
-                }),
-            )
-            .await
-            .expect("write finished");
+            let sent = String::from_utf8(bytes).expect("utf8 command");
+            assert!(sent.starts_with("echo hi; printf '\\n__MUX_DONE_"));
+            let marker_start = sent.find("__MUX_DONE_").expect("sentinel prefix");
+            let colon_rel = sent[marker_start..].find(':').expect("sentinel colon");
+            let prefix = &sent[marker_start..=(marker_start + colon_rel)];
+            for (seq, bytes) in [
+                (1, format!("{sent}\nhi\r\n").into_bytes()),
+                (2, format!("\r\n{prefix}0__\r\n").into_bytes()),
+            ] {
+                write_frame(
+                    &mut server_stream,
+                    &ServerMessage::Event(ServerEvent::PaneOutput {
+                        session_id,
+                        pane_id: pane1,
+                        sequence: seq,
+                        bytes,
+                    }),
+                )
+                .await
+                .expect("write output");
+            }
 
             let msg: ClientMessage = read_frame(&mut server_stream).await.expect("stage");
             let ClientMessage::Request {
@@ -604,8 +663,10 @@ mod tests {
         .await
         .expect("run");
         assert!(ran.waited);
-        assert_eq!(ran.program.as_deref(), Some("echo"));
-        assert_eq!(ran.output.as_deref(), Some("hi\r\n"));
+        assert_eq!(ran.exit.as_ref().and_then(|e| e.code), Some(0));
+        assert!(ran.exit.as_ref().is_some_and(|e| e.success));
+        assert!(ran.output.as_deref().is_some_and(|s| s.contains("hi\r\n")));
+        assert!(ran.output.as_deref().is_some_and(|s| !s.contains(":0__")));
 
         let dir = tempdir().expect("tempdir");
         let file = dir.path().join("notes.txt");

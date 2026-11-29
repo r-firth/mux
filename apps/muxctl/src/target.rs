@@ -663,7 +663,7 @@ mod tests {
             proxy_jump: Some("bastion".to_owned()),
         }];
 
-        // Tailscale peer short name -> MagicDNS:7878
+        // Tailscale peer short name -> MagicDNS:4800
         let ts = resolve_target_with_sources(
             Some("studio"),
             None,
@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(
             ts.transport,
             TransportTarget::Tcp {
-                addr: "studio.tail1234.ts.net:7878".to_owned(),
+                addr: "studio.tail1234.ts.net:4800".to_owned(),
                 auth_token: None,
             }
         );

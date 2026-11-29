@@ -64,7 +64,20 @@ pub fn resolve_daemon_launch(
     current_exe: Option<&Path>,
     state_dir: &Path,
 ) -> (PathBuf, Vec<String>) {
-    if let Some(dir) = current_exe.and_then(Path::parent) {
+    let mut candidate_dirs = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            candidate_dirs.push(dir.to_path_buf());
+        }
+        if let Ok(resolved) = std::fs::canonicalize(exe)
+            && let Some(dir) = resolved.parent()
+            && !candidate_dirs.iter().any(|existing| existing == dir)
+        {
+            candidate_dirs.push(dir.to_path_buf());
+        }
+    }
+
+    for dir in candidate_dirs {
         let muxd = dir.join("muxd");
         if muxd.is_file() {
             return (
