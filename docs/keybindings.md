@@ -475,8 +475,9 @@ first. When attached to a remote native `muxd` host, the palette also lists
 active port forwards (choose one to stop it), detected listening ports, and
 `forward port…`, `forwarded ports`, and `stop all port forwards`; typing
 `forward 3000`, `fwd :8080`, `port 5173`, or `:9000` offers a row to forward
-and open that port directly. `teleport: hosts & sessions` (`Cmd+Shift+H`)
-opens the Teleport sheet.
+and open that port directly. `teleport: hosts & sessions` (`Cmd+Shift+H`) opens the Teleport sheet. For the
+embedded macOS server, `Cmd+P` also offers `server status`,
+`copy mobile pwa link`, and `copy server auth token`.
 When nothing matches, the one row left finds what you typed in the pane
 with the keys, as `Cmd+F` would.
 
@@ -517,18 +518,23 @@ Tailscale discovery, and SSH Compatibility Mode.
 
 ## Settings sheet
 
-`Cmd+,` opens settings: the agents `Ctrl+a` offers, each on or off.
+`Cmd+,` opens settings: the agents `Ctrl+a` offers, each on or off, followed by
+**tailnet server & mobile pwa** for sharing `Mux.app`'s embedded daemon over
+Tailscale (`share on tailnet`, `mobile pwa`, `mobile pwa link` to copy the
+one-tap `#token=…` handoff URL, `auth token` to copy `server-token`, and
+`rotate token` to generate a fresh 256-bit bearer token).
 
 | Keys | Action |
 | --- | --- |
-| `j` / `k` or Up / Down | Choose an agent |
-| Space or Return | Turn it on or off; the change is saved at once |
+| `j` / `k` or Up / Down | Choose an agent or server row |
+| Space or Return | Toggle a setting, copy the Mobile PWA link or auth token, or rotate the token; toggles save at once |
 | `o` | Show `settings.json` in Finder |
 | Escape or `Cmd+,` | Close the sheet |
 
-The sheet reads `settings.json` each time it opens, so agents added by hand
-under `agent_servers` appear without a restart. While the file doesn't parse,
-the sheet says so and saves nothing.
+The sheet reads `settings.json` and live `<state_dir>/server.json` metadata
+each time it opens, so edits made by hand under `agent_servers` or `server`
+appear without a restart. While the file doesn't parse, the sheet says so and
+saves nothing.
 
 ## Agent surface
 

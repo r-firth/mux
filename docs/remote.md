@@ -54,6 +54,48 @@ Available `muxd` flags:
 | `--auth-token <TOKEN>` | none | Explicit bearer token for TCP and Web listeners (overrides `MUX_AUTH_TOKEN` and `server-token`) |
 | `--replay-bytes-per-pane <BYTES>` | `4194304` (4 MiB) | Maximum raw VT replay retained per pane |
 
+### Option C: Enable the embedded server inside `Mux.app` (macOS)
+
+On a Mac running `Mux.app`, you do not need to launch a separate `muxd`
+process. Open Settings (`Cmd+,`) and scroll to **tailnet server & mobile pwa**:
+
+- **`share on tailnet`**: enables the embedded daemon's authenticated TCP
+  listener (default port `4800`, bound to your Tailscale IPv4 address when
+  available, or `127.0.0.1` if Tailscale is down).
+- **`mobile pwa`**: serves the embedded Mobile PWA gateway alongside TCP
+  (default port `4801`).
+- **`mobile pwa link`** (`copy`): copies a one-tap handoff link
+  (`http://<host>:<web_port>/#token=<token>`) to your clipboard without
+  displaying the raw token. Opening it in mobile Chrome authenticates
+  automatically and clears the fragment.
+- **`auth token`** (`copy`) / **`rotate token`** (`rotate`): copies
+  `<state_dir>/server-token` (creating a `0600` token if absent) or generates a
+  fresh 256-bit token and copies it.
+
+The same actions are available from `Cmd+P` (`copy mobile pwa link`,
+`copy server auth token`, and `server status`).
+
+Settings are stored under the `server` block in
+`~/Library/Application Support/io.mux.Mux/settings.json` (defaults shown):
+
+```json
+{
+  "server": {
+    "enabled": false,
+    "listen_tailscale": true,
+    "bind_addr": null,
+    "tcp_port": 4800,
+    "web_enabled": true,
+    "web_port": 4801
+  }
+}
+```
+
+Set `bind_addr` to an explicit IP or `ip:port` string to override
+`listen_tailscale`. Restart the daemon for listener or token-rotation changes
+to take effect; if a network bind fails, the embedded daemon falls back to its
+local Unix socket so local Mux always starts.
+
 ### Authentication tokens and state files
 
 Whenever `--listen`, `--listen-tailscale`, or `--web-listen` is set without
@@ -235,9 +277,11 @@ required.
    ```
 
 3. On your Android phone (connected to the same Tailnet), open Chrome and visit
-   `http://<host>.<tailnet>.ts.net:4801/` (or `http://100.x.y.z:4801/`).
-4. Paste the bearer token at the auth gate. The PWA stores it locally in
-   `localStorage` and connects over HTTP and WebSocket.
+   `http://<host>.<tailnet>.ts.net:4801/` (or `http://100.x.y.z:4801/`), or
+   open the link copied from `Mux.app`'s **Settings** (`Cmd+,`) / `Cmd+P`
+   (`copy mobile pwa link`), which carries `#token=<token>` for one-tap login.
+4. If you opened the bare URL, paste the bearer token at the auth gate. The PWA
+   stores it locally in `localStorage` and connects over HTTP and WebSocket.
 5. In Chrome's menu, tap **Add to Home screen** (or **Install app**) to pin Mux
    as a standalone full-screen app.
 
