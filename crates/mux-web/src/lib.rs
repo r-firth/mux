@@ -12,6 +12,7 @@ pub mod mock;
 pub mod ws;
 
 use std::collections::HashSet;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -116,13 +117,25 @@ pub trait WebBackend: Send + Sync + 'static {
 }
 
 /// Configuration for [`WebServer`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WebServerConfig {
     /// Address to bind (`127.0.0.1:0` for ephemeral port, or tailnet IP + port).
     pub bind_addr: SocketAddr,
     /// Optional shared bearer token. When `Some`, every `/api/v1/*` endpoint
     /// (except `/api/v1/health`) and `/api/v1/ws` enforces constant-time token verification.
     pub auth_token: Option<String>,
+}
+
+impl fmt::Debug for WebServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebServerConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for WebServerConfig {
@@ -510,7 +523,11 @@ async fn run_websocket_session<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let host = state.backend.host_info(state.auth_required()).await;
+    let host = if authenticated {
+        Some(state.backend.host_info(state.auth_required()).await)
+    } else {
+        None
+    };
     ws.send_json(&WsServerMessage::Hello {
         api_version: API_VERSION.to_owned(),
         host,
@@ -696,7 +713,7 @@ where
         let host = state.backend.host_info(state.auth_required()).await;
         ws.send_json(&WsServerMessage::Hello {
             api_version: API_VERSION.to_owned(),
-            host,
+            host: Some(host),
             authenticated: true,
         })
         .await?;
@@ -879,4 +896,26 @@ fn method_not_allowed() -> HttpResponse {
         "method_not_allowed",
         "HTTP method not allowed for this route",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_server_config_debug_redacts_auth_token() {
+        let cfg = WebServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 7878)),
+            auth_token: Some("secret-bearer-token".to_owned()),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("secret-bearer-token"));
+        assert!(rendered.contains("[REDACTED]"));
+
+        let open_cfg = WebServerConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 7878)),
+            auth_token: None,
+        };
+        assert!(format!("{open_cfg:?}").contains("None"));
+    }
 }

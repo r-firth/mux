@@ -327,6 +327,7 @@ async fn websocket_auth_rejection_and_live_terminal_round_trip() {
         assert!(matches!(
             hello,
             WsServerMessage::Hello {
+                host: None,
                 authenticated: false,
                 ..
             }
@@ -373,6 +374,7 @@ async fn websocket_auth_rejection_and_live_terminal_round_trip() {
     assert!(matches!(
         h,
         WsServerMessage::Hello {
+            host: Some(_),
             authenticated: true,
             ..
         }

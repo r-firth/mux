@@ -1,6 +1,8 @@
 //! Versioned HTTP JSON and WebSocket API schema (`v1`) for the Mux Mobile PWA
 //! and future native Android/mobile clients.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Current HTTP/WebSocket API version string.
@@ -314,7 +316,7 @@ pub enum FleetEventKind {
 }
 
 /// Client-to-server JSON message over `/api/v1/ws`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsClientMessage {
     Auth {
@@ -346,13 +348,55 @@ pub enum WsClientMessage {
     },
 }
 
+impl fmt::Debug for WsClientMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auth { .. } => f
+                .debug_struct("Auth")
+                .field("token", &"[REDACTED]")
+                .finish(),
+            Self::AttachSession { session_id } => f
+                .debug_struct("AttachSession")
+                .field("session_id", session_id)
+                .finish(),
+            Self::AttachPane { pane_id } => f
+                .debug_struct("AttachPane")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::Input { pane_id, data_b64 } => f
+                .debug_struct("Input")
+                .field("pane_id", pane_id)
+                .field("data_b64_len", &data_b64.len())
+                .finish(),
+            Self::Resize {
+                pane_id,
+                cols,
+                rows,
+            } => f
+                .debug_struct("Resize")
+                .field("pane_id", pane_id)
+                .field("cols", cols)
+                .field("rows", rows)
+                .finish(),
+            Self::SubscribeFleet => f.write_str("SubscribeFleet"),
+            Self::WorkspaceAction { session_id, action } => f
+                .debug_struct("WorkspaceAction")
+                .field("session_id", session_id)
+                .field("action", action)
+                .finish(),
+            Self::Ping { ts } => f.debug_struct("Ping").field("ts", ts).finish(),
+        }
+    }
+}
+
 /// Server-to-client JSON message over `/api/v1/ws`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsServerMessage {
     Hello {
         api_version: String,
-        host: HostInfoResponse,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostInfoResponse>,
         authenticated: bool,
     },
     Sessions {
@@ -461,5 +505,15 @@ mod tests {
         assert!(FleetState::Blocked.rank() < FleetState::Error.rank());
         assert!(FleetState::Error.rank() < FleetState::Done.rank());
         assert!(FleetState::Done.rank() < FleetState::Working.rank());
+    }
+
+    #[test]
+    fn ws_auth_debug_redacts_token() {
+        let msg = WsClientMessage::Auth {
+            token: "super-secret-bearer".to_owned(),
+        };
+        let rendered = format!("{msg:?}");
+        assert!(!rendered.contains("super-secret-bearer"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

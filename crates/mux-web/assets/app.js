@@ -135,6 +135,19 @@
     return state === "blocked" || state === "error";
   }
 
+  function safeHttpUrl(raw) {
+    if (!raw || typeof raw !== "string") {
+      return null;
+    }
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.href;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   const state = {
     token: "",
     authRequired: false,
@@ -569,7 +582,12 @@
         if (host.is_self) {
           showToast(`Connected to ${host.name}`);
         } else if (host.online && host.pwa_url) {
-          window.open(host.pwa_url, "_blank", "noopener");
+          const safeUrl = safeHttpUrl(host.pwa_url);
+          if (safeUrl) {
+            window.open(safeUrl, "_blank", "noopener");
+          } else {
+            showToast(`Unsupported URL for ${host.name}`);
+          }
         } else {
           showToast(`${host.name} is offline`);
         }
@@ -773,16 +791,19 @@
       });
       actions.appendChild(copyBtn);
 
-      const openLink = document.createElement("a");
-      openLink.className = "btn-mini accent";
-      openLink.href = item.url;
-      openLink.target = "_blank";
-      openLink.rel = "noopener noreferrer";
-      openLink.style.textDecoration = "none";
-      openLink.style.display = "inline-flex";
-      openLink.style.alignItems = "center";
-      openLink.textContent = "open";
-      actions.appendChild(openLink);
+      const safePortUrl = safeHttpUrl(item.url);
+      if (safePortUrl) {
+        const openLink = document.createElement("a");
+        openLink.className = "btn-mini accent";
+        openLink.href = safePortUrl;
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        openLink.style.textDecoration = "none";
+        openLink.style.display = "inline-flex";
+        openLink.style.alignItems = "center";
+        openLink.textContent = "open";
+        actions.appendChild(openLink);
+      }
 
       card.appendChild(info);
       card.appendChild(actions);
@@ -950,8 +971,10 @@
   function handleWsMessage(msg) {
     switch (msg.type) {
       case "hello":
-        state.hostInfo = msg.host;
-        dom.hostPill.textContent = (msg.host.hostname || msg.host.host_id).split(".")[0];
+        if (msg.host) {
+          state.hostInfo = msg.host;
+          dom.hostPill.textContent = (msg.host.hostname || msg.host.host_id).split(".")[0];
+        }
         if (msg.authenticated) {
           state.wsConnected = true;
           setConnStatus("live", "live");

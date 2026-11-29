@@ -194,7 +194,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         let y = b.get(i).copied().unwrap_or(0);
         diff |= usize::from(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

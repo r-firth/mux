@@ -185,90 +185,143 @@ impl<S> WsStream<S> {
     }
 }
 
+/// Inspect `buf` for a complete RFC 6455 frame without mutating `buf`.
+///
+/// Returns `Ok(None)` when more bytes are required, or `Ok(Some((consumed, frame)))`
+/// once the full frame (header + extended length + mask key + payload) is present.
+fn try_parse_frame(
+    buf: &[u8],
+    role: WsRole,
+    max_message_size: usize,
+) -> Result<Option<(usize, WsFrame)>, WsError> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let b0 = buf[0];
+    let b1 = buf[1];
+
+    let fin = (b0 & 0x80) != 0;
+    let rsv = b0 & 0x70;
+    if rsv != 0 {
+        return Err(WsError::Protocol("non-zero RSV bits without extension"));
+    }
+    let opcode = Opcode::from_u8(b0 & 0x0F)?;
+    let masked = (b1 & 0x80) != 0;
+    let len_code = b1 & 0x7F;
+
+    match role {
+        WsRole::Server if !masked => return Err(WsError::UnmaskedClientFrame),
+        WsRole::Client if masked => return Err(WsError::MaskedServerFrame),
+        _ => {}
+    }
+
+    if opcode.is_control() && !fin {
+        return Err(WsError::Protocol("control frame must not be fragmented"));
+    }
+
+    let mut offset = 2;
+    let payload_len: usize = match len_code {
+        0..=125 => usize::from(len_code),
+        126 => {
+            if buf.len() < offset + 2 {
+                return Ok(None);
+            }
+            let n = usize::from(u16::from_be_bytes([buf[offset], buf[offset + 1]]));
+            offset += 2;
+            n
+        }
+        127 => {
+            if buf.len() < offset + 8 {
+                return Ok(None);
+            }
+            let raw = u64::from_be_bytes([
+                buf[offset],
+                buf[offset + 1],
+                buf[offset + 2],
+                buf[offset + 3],
+                buf[offset + 4],
+                buf[offset + 5],
+                buf[offset + 6],
+                buf[offset + 7],
+            ]);
+            offset += 8;
+            if (raw >> 63) != 0 {
+                return Err(WsError::Protocol("MSB of 64-bit payload length must be 0"));
+            }
+            usize::try_from(raw).map_err(|_| WsError::MessageTooLarge(max_message_size))?
+        }
+        _ => unreachable!(),
+    };
+
+    if opcode.is_control() && payload_len > MAX_CONTROL_PAYLOAD {
+        return Err(WsError::Protocol("control frame payload exceeds 125 bytes"));
+    }
+    if payload_len > max_message_size {
+        return Err(WsError::MessageTooLarge(max_message_size));
+    }
+
+    let mask_key = if masked {
+        if buf.len() < offset + 4 {
+            return Ok(None);
+        }
+        let mk = [
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ];
+        offset += 4;
+        Some(mk)
+    } else {
+        None
+    };
+
+    let total_len = offset
+        .checked_add(payload_len)
+        .ok_or(WsError::MessageTooLarge(max_message_size))?;
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+
+    let mut payload = buf[offset..total_len].to_vec();
+    if let Some(key) = mask_key {
+        apply_mask(&mut payload, key);
+    }
+
+    Ok(Some((
+        total_len,
+        WsFrame {
+            fin,
+            opcode,
+            payload,
+        },
+    )))
+}
+
 impl<S> WsStream<S>
 where
     S: AsyncRead + Unpin,
 {
-    async fn read_exact_buffered(&mut self, len: usize) -> Result<Vec<u8>, WsError> {
+    /// Read a single RFC 6455 frame.
+    ///
+    /// Cancellation-safe: `self.read_buf` is only drained atomically once an entire
+    /// frame has been buffered, so dropping this future inside `tokio::select!` never
+    /// loses header/mask bytes or desynchronizes the stream.
+    pub async fn read_frame(&mut self) -> Result<WsFrame, WsError> {
         let mut temp = [0u8; 4096];
-        while self.read_buf.len() < len {
+        loop {
+            if let Some((consumed, frame)) =
+                try_parse_frame(&self.read_buf, self.role, self.max_message_size)?
+            {
+                self.read_buf.drain(..consumed);
+                return Ok(frame);
+            }
             let n = self.stream.read(&mut temp).await?;
             if n == 0 {
                 return Err(WsError::UnexpectedEof);
             }
             self.read_buf.extend_from_slice(&temp[..n]);
         }
-        Ok(self.read_buf.drain(..len).collect())
-    }
-
-    /// Read a single RFC 6455 frame.
-    pub async fn read_frame(&mut self) -> Result<WsFrame, WsError> {
-        let header = self.read_exact_buffered(2).await?;
-        let b0 = header[0];
-        let b1 = header[1];
-
-        let fin = (b0 & 0x80) != 0;
-        let rsv = b0 & 0x70;
-        if rsv != 0 {
-            return Err(WsError::Protocol("non-zero RSV bits without extension"));
-        }
-        let opcode = Opcode::from_u8(b0 & 0x0F)?;
-        let masked = (b1 & 0x80) != 0;
-        let len_code = b1 & 0x7F;
-
-        match self.role {
-            WsRole::Server if !masked => return Err(WsError::UnmaskedClientFrame),
-            WsRole::Client if masked => return Err(WsError::MaskedServerFrame),
-            _ => {}
-        }
-
-        if opcode.is_control() && !fin {
-            return Err(WsError::Protocol("control frame must not be fragmented"));
-        }
-
-        let payload_len: usize = match len_code {
-            0..=125 => usize::from(len_code),
-            126 => {
-                let ext = self.read_exact_buffered(2).await?;
-                usize::from(u16::from_be_bytes([ext[0], ext[1]]))
-            }
-            127 => {
-                let ext = self.read_exact_buffered(8).await?;
-                let raw = u64::from_be_bytes([
-                    ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
-                ]);
-                if (raw >> 63) != 0 {
-                    return Err(WsError::Protocol("MSB of 64-bit payload length must be 0"));
-                }
-                usize::try_from(raw).map_err(|_| WsError::MessageTooLarge(self.max_message_size))?
-            }
-            _ => unreachable!(),
-        };
-
-        if opcode.is_control() && payload_len > MAX_CONTROL_PAYLOAD {
-            return Err(WsError::Protocol("control frame payload exceeds 125 bytes"));
-        }
-        if payload_len > self.max_message_size {
-            return Err(WsError::MessageTooLarge(self.max_message_size));
-        }
-
-        let mask_key = if masked {
-            let mk = self.read_exact_buffered(4).await?;
-            Some([mk[0], mk[1], mk[2], mk[3]])
-        } else {
-            None
-        };
-
-        let mut payload = self.read_exact_buffered(payload_len).await?;
-        if let Some(key) = mask_key {
-            apply_mask(&mut payload, key);
-        }
-
-        Ok(WsFrame {
-            fin,
-            opcode,
-            payload,
-        })
     }
 
     /// Read the next complete WebSocket message, reassembling fragmented data frames
@@ -558,5 +611,53 @@ Sec-WebSocket-Version: 13\r\n\r\n";
         bad_client.send_text("unmasked").await.expect("send");
         let err = server.read_message().await.expect_err("must reject");
         assert!(matches!(err, WsError::UnmaskedClientFrame));
+    }
+
+    #[tokio::test]
+    async fn read_message_is_cancellation_safe_mid_frame() {
+        let (mut raw_client, server_io) = tokio::io::duplex(4096);
+        let mut server = WsStream::new(server_io, Vec::new(), WsRole::Server);
+
+        // Build a valid masked client text frame for "hello-cancel-safe"
+        let text = b"hello-cancel-safe";
+        let mask_key = [0x37, 0xFA, 0x21, 0x3D];
+        let mut frame = Vec::new();
+        frame.push(0x81); // FIN + Text
+        #[allow(clippy::cast_possible_truncation)]
+        frame.push(0x80 | (text.len() as u8));
+        frame.extend_from_slice(&mask_key);
+        let mut masked_payload = text.to_vec();
+        apply_mask(&mut masked_payload, mask_key);
+        frame.extend_from_slice(&masked_payload);
+
+        // Send only the first 4 bytes (header + half of mask key)
+        raw_client.write_all(&frame[..4]).await.expect("partial 1");
+        raw_client.flush().await.expect("flush 1");
+
+        // Cancel read_message mid-frame via tokio::select!
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let _ = tx.send(());
+        tokio::select! {
+            biased;
+            res = server.read_message() => panic!("should not complete on 4 bytes: {res:?}"),
+            _ = rx => {}
+        }
+
+        // Send 5 more bytes (rest of mask key + partial payload) and cancel again
+        raw_client.write_all(&frame[4..9]).await.expect("partial 2");
+        raw_client.flush().await.expect("flush 2");
+        let (tx2, rx2) = tokio::sync::oneshot::channel::<()>();
+        let _ = tx2.send(());
+        tokio::select! {
+            biased;
+            res = server.read_message() => panic!("should not complete on 9 bytes: {res:?}"),
+            _ = rx2 => {}
+        }
+
+        // Send the remaining bytes and verify clean reassembly
+        raw_client.write_all(&frame[9..]).await.expect("rest");
+        raw_client.flush().await.expect("flush rest");
+        let msg = server.read_message().await.expect("decode").expect("some");
+        assert_eq!(msg, WsMessage::Text("hello-cancel-safe".to_owned()));
     }
 }
