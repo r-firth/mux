@@ -198,6 +198,7 @@ impl DaemonState {
                 saved.size,
                 self.replay_bytes_per_pane,
                 events.clone(),
+                self.pane_tap.clone(),
                 history
                     .as_deref()
                     .map(|text| (text, crate::pane::HISTORY_RULE)),
@@ -220,6 +221,8 @@ impl DaemonState {
             model: RwLock::new(saved.model),
             panes: RwLock::new(panes),
             events,
+            pane_tap: self.pane_tap.clone(),
+            created_ms: super::now_ms(),
             spawn: SpawnTemplate {
                 cwd: session_cwd,
                 command: saved.command,

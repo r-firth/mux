@@ -157,6 +157,7 @@ impl SessionRuntime {
             self.spawn.size,
             replay_bytes,
             self.events.clone(),
+            self.pane_tap.clone(),
             text,
         )
     }

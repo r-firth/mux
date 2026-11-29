@@ -6,12 +6,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mux_protocol::{ProcessExit, ServerEvent, SpawnCommand};
-#[cfg(not(feature = "ghostty"))]
-use mux_terminal::ReplayEngine;
+use mux_protocol::{AttachMode, ProcessExit, ServerEvent, SpawnCommand};
 use mux_terminal::{
-    KITTY_KEYBOARD_REPORT_EVENTS, KITTY_KEYBOARD_RESET_SEQUENCE, TerminalEngine, TerminalError,
-    TerminalSize, TitleScanner,
+    KITTY_KEYBOARD_REPORT_EVENTS, KITTY_KEYBOARD_RESET_SEQUENCE, ReplayEngine, TerminalEngine,
+    TerminalError, TerminalSize, TitleScanner,
 };
 #[cfg(feature = "ghostty")]
 use mux_terminal_ghostty::{GhosttyEngine, GhosttyTheme};
@@ -81,16 +79,20 @@ struct PaneOutputWorker {
     session_id: SessionId,
     pane_id: PaneId,
     terminal: Arc<Mutex<Box<dyn TerminalEngine>>>,
+    #[cfg(feature = "ghostty")]
+    vt_replay: Arc<Mutex<ReplayEngine>>,
     response_writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     shell_process_id: Option<u32>,
     title: Arc<Mutex<TitleScanner>>,
     events: broadcast::Sender<ServerEvent>,
+    pane_tap: broadcast::Sender<ServerEvent>,
 }
 
 impl PaneOutputWorker {
     fn run(self, output_receiver: &Receiver<Vec<u8>>) {
         let mut foreground = ForegroundProcessTracker::new(self.shell_process_id);
+        let mut osc52 = crate::osc52::Osc52Scanner::new();
         let mut last_batch: Option<Instant> = None;
         let mut compression_owed = false;
         loop {
@@ -149,6 +151,12 @@ impl PaneOutputWorker {
                 // nothing to keep them for.
                 let _ = title.take_copied();
             }
+            for text in osc52.scan(&bytes) {
+                let _ = self.events.send(ServerEvent::ClipboardSet {
+                    pane_id: self.pane_id,
+                    text,
+                });
+            }
             if reset_keyboard {
                 warn!(
                     session_id = %self.session_id,
@@ -157,12 +165,16 @@ impl PaneOutputWorker {
                 );
                 bytes.extend_from_slice(KITTY_KEYBOARD_RESET_SEQUENCE);
             }
-            let _ = self.events.send(ServerEvent::PaneOutput {
+            let event = ServerEvent::PaneOutput {
                 session_id: self.session_id,
                 pane_id: self.pane_id,
                 sequence: output_sequence,
                 bytes,
-            });
+            };
+            if self.pane_tap.receiver_count() > 0 {
+                let _ = self.pane_tap.send(event.clone());
+            }
+            let _ = self.events.send(event);
             if disconnected {
                 break;
             }
@@ -194,6 +206,10 @@ impl PaneOutputWorker {
         let mut terminal = self.terminal.lock();
         let output_sequence = terminal.next_output_sequence();
         terminal.apply_output(output_sequence, bytes)?;
+        #[cfg(feature = "ghostty")]
+        {
+            let _ = self.vt_replay.lock().apply_output(output_sequence, bytes);
+        }
         let reset_keyboard =
             shell_regained && terminal.kitty_keyboard_flags()? & KITTY_KEYBOARD_REPORT_EVENTS != 0;
         if reset_keyboard {
@@ -248,6 +264,9 @@ pub struct PaneRuntime {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     terminal: Arc<Mutex<Box<dyn TerminalEngine>>>,
+    #[cfg(feature = "ghostty")]
+    vt_replay: Arc<Mutex<ReplayEngine>>,
+    size: Mutex<TerminalSize>,
     exit_status: Arc<Mutex<Option<ProcessExit>>>,
     process_id: Option<u32>,
     /// The window title from the pane's output, for clients that attach
@@ -333,6 +352,7 @@ fn names_another_terminal(key: &str) -> bool {
 }
 
 impl PaneRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         session_id: SessionId,
         id: PaneId,
@@ -341,6 +361,7 @@ impl PaneRuntime {
         size: TerminalSize,
         replay_bytes: usize,
         events: broadcast::Sender<ServerEvent>,
+        pane_tap: broadcast::Sender<ServerEvent>,
     ) -> Result<Arc<Self>, PaneError> {
         Self::spawn_with_history(
             session_id,
@@ -350,6 +371,7 @@ impl PaneRuntime {
             size,
             replay_bytes,
             events,
+            pane_tap,
             None,
         )
     }
@@ -366,6 +388,7 @@ impl PaneRuntime {
         size: TerminalSize,
         replay_bytes: usize,
         events: broadcast::Sender<ServerEvent>,
+        pane_tap: broadcast::Sender<ServerEvent>,
         history: Option<(&str, &str)>,
     ) -> Result<Arc<Self>, PaneError> {
         let size = size.validate()?;
@@ -408,13 +431,22 @@ impl PaneRuntime {
         drop(pair.slave);
 
         let mut engine = create_terminal_engine(size, replay_bytes)?;
+        #[cfg(feature = "ghostty")]
+        let mut vt_replay_engine = ReplayEngine::new(size, replay_bytes);
         if let Some((text, rule)) = history.filter(|(text, _)| !text.trim().is_empty()) {
             // Before the reader starts, so it lands ahead of the shell's
             // first output.
             let sequence = engine.next_output_sequence();
-            engine.apply_output(sequence, &history_output(text, rule))?;
+            let rendered = history_output(text, rule);
+            engine.apply_output(sequence, &rendered)?;
+            #[cfg(feature = "ghostty")]
+            {
+                let _ = vt_replay_engine.apply_output(sequence, &rendered);
+            }
         }
         let terminal: Arc<Mutex<Box<dyn TerminalEngine>>> = Arc::new(Mutex::new(engine));
+        #[cfg(feature = "ghostty")]
+        let vt_replay = Arc::new(Mutex::new(vt_replay_engine));
         let exit_status = Arc::new(Mutex::new(None));
         let master = Arc::new(Mutex::new(pair.master));
         let title = Arc::new(Mutex::new(TitleScanner::default()));
@@ -424,11 +456,14 @@ impl PaneRuntime {
                 session_id,
                 pane_id: id,
                 terminal: Arc::clone(&terminal),
+                #[cfg(feature = "ghostty")]
+                vt_replay: Arc::clone(&vt_replay),
                 response_writer: Arc::clone(&writer),
                 master: Arc::clone(&master),
                 shell_process_id: process_id,
                 title: Arc::clone(&title),
                 events: events.clone(),
+                pane_tap: pane_tap.clone(),
             },
         )?;
 
@@ -442,11 +477,15 @@ impl PaneRuntime {
                         success: status.success(),
                     };
                     *exit_status_for_thread.lock() = Some(process_exit);
-                    let _ = events.send(ServerEvent::PaneExited {
+                    let exit_event = ServerEvent::PaneExited {
                         session_id,
                         pane_id: id,
                         status: process_exit,
-                    });
+                    };
+                    if pane_tap.receiver_count() > 0 {
+                        let _ = pane_tap.send(exit_event.clone());
+                    }
+                    let _ = events.send(exit_event);
                     debug!(%session_id, pane_id = %id, ?process_id, %status, "pane process exited");
                 }
                 Err(error) => {
@@ -460,6 +499,9 @@ impl PaneRuntime {
             writer,
             killer: Mutex::new(killer),
             terminal,
+            #[cfg(feature = "ghostty")]
+            vt_replay,
+            size: Mutex::new(size),
             exit_status,
             process_id,
             title,
@@ -490,6 +532,11 @@ impl PaneRuntime {
             let mut terminal = self.terminal.lock();
             self.master.lock().resize(to_pty_size(size))?;
             terminal.resize(size)?;
+            #[cfg(feature = "ghostty")]
+            {
+                let _ = self.vt_replay.lock().resize(size);
+            }
+            *self.size.lock() = size;
             terminal.take_pty_responses()?
         };
         if !responses.is_empty() {
@@ -498,8 +545,32 @@ impl PaneRuntime {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn attachment(&self) -> Result<mux_protocol::PaneAttachment, PaneError> {
-        let terminal = self.terminal.lock().attachment()?;
+        self.attachment_with_mode(AttachMode::GhosttyCheckpoint)
+    }
+
+    pub fn attachment_with_mode(
+        &self,
+        mode: AttachMode,
+    ) -> Result<mux_protocol::PaneAttachment, PaneError> {
+        let terminal = match mode {
+            AttachMode::GhosttyCheckpoint => self.terminal.lock().attachment()?,
+            AttachMode::VtReplay => {
+                #[cfg(feature = "ghostty")]
+                {
+                    let mut att = self.vt_replay.lock().attachment()?;
+                    att.checkpoint = None;
+                    att
+                }
+                #[cfg(not(feature = "ghostty"))]
+                {
+                    let mut att = self.terminal.lock().attachment()?;
+                    att.checkpoint = None;
+                    att
+                }
+            }
+        };
         terminal.validate_sequence_contract()?;
         // Asked apart: the exit status is held while the attachment is built.
         let program = self.running_program();
@@ -516,6 +587,21 @@ impl PaneRuntime {
             program,
             command_endings,
         })
+    }
+
+    #[must_use]
+    pub const fn process_id(&self) -> Option<u32> {
+        self.process_id
+    }
+
+    #[must_use]
+    pub fn size(&self) -> TerminalSize {
+        *self.size.lock()
+    }
+
+    #[must_use]
+    pub fn title(&self) -> Option<String> {
+        self.title.lock().title().map(str::to_owned)
     }
 
     pub fn kill(&self) -> Result<(), PaneError> {

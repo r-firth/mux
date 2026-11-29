@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mux_acp::{
     AgentConfigValueSelection, AgentEvent, AgentManager, AgentPrompt, AgentSessionSnapshot,
     AgentSpec,
 };
 use mux_protocol::{
-    CreateSession, ErrorCode, RemoteError, RunningProgram, ServerEvent, SessionAttachment,
-    SessionSelector, SessionSummary, SpawnCommand,
+    AttachMode, CreateSession, ErrorCode, HostInfo, ListeningPort, RemoteError, RunningProgram,
+    ServerEvent, SessionAttachment, SessionSelector, SessionSummary, SpawnCommand,
 };
 use mux_terminal::TerminalSize;
 use mux_workspace::{AgentSessionId, PaneId, Session, SessionId, TabId, WorkspaceCommand};
@@ -27,6 +28,7 @@ mod restore;
 pub struct DaemonState {
     state_dir: PathBuf,
     replay_bytes_per_pane: usize,
+    host_info: HostInfo,
     sessions: RwLock<HashMap<SessionId, Arc<SessionRuntime>>>,
     agents: AgentManager,
     /// The workspace as last written to disk.
@@ -38,13 +40,77 @@ pub struct DaemonState {
     fleet_events: broadcast::Sender<mux_fleet::FleetEvent>,
     /// The fleet as last written to disk.
     saved_fleet: Mutex<String>,
+    /// Latest listening TCP ports detected for pane child processes.
+    listening_ports: RwLock<Vec<ListeningPort>>,
+    ports_polled_at: Mutex<Option<Instant>>,
+    /// Daemon-wide events broadcast to every connected client (e.g. `ListeningPortsChanged`).
+    global_events: broadcast::Sender<ServerEvent>,
+    /// Tap channel mirroring pane output, exit, and workspace changes across all
+    /// sessions for the embedded web gateway (only populated while subscribed).
+    pane_tap: broadcast::Sender<ServerEvent>,
+}
+
+/// Snapshot of a single pane used by the embedded web gateway.
+#[derive(Clone, Debug)]
+pub struct WebPaneSnapshot {
+    pub pane_id: PaneId,
+    pub session_id: SessionId,
+    pub tab_id: TabId,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub program: Option<String>,
+    pub size: TerminalSize,
+    pub active: bool,
+}
+
+/// Snapshot of a tab used by the embedded web gateway.
+#[derive(Clone, Debug)]
+pub struct WebTabSnapshot {
+    pub tab_id: TabId,
+    pub title: String,
+    pub ink: Option<u8>,
+    pub active: bool,
+    pub panes: Vec<WebPaneSnapshot>,
+}
+
+/// Snapshot of a session used by the embedded web gateway.
+#[derive(Clone, Debug)]
+pub struct WebSessionSnapshot {
+    pub session_id: SessionId,
+    pub name: String,
+    pub active_tab_id: TabId,
+    pub created_ms: u64,
+    pub tabs: Vec<WebTabSnapshot>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 impl DaemonState {
+    #[must_use]
     pub fn new(state_dir: PathBuf, replay_bytes_per_pane: usize) -> Self {
+        let host_id = crate::auth::load_or_create_host_id(&state_dir)
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+        let hostname = crate::auth::system_hostname();
+        let host_info = crate::auth::local_host_info(host_id, hostname);
+        Self::with_host_info(state_dir, replay_bytes_per_pane, host_info)
+    }
+
+    #[must_use]
+    pub fn with_host_info(
+        state_dir: PathBuf,
+        replay_bytes_per_pane: usize,
+        host_info: HostInfo,
+    ) -> Self {
         Self {
             state_dir,
             replay_bytes_per_pane,
+            host_info,
             sessions: RwLock::new(HashMap::new()),
             agents: AgentManager::new(),
             saved_workspace: Mutex::new(String::new()),
@@ -52,6 +118,166 @@ impl DaemonState {
             fleet: Mutex::new(mux_fleet::Fleet::default()),
             fleet_events: broadcast::channel(256).0,
             saved_fleet: Mutex::new(String::new()),
+            listening_ports: RwLock::new(Vec::new()),
+            ports_polled_at: Mutex::new(None),
+            global_events: broadcast::channel(256).0,
+            pane_tap: broadcast::channel(2_048).0,
+        }
+    }
+
+    #[must_use]
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    #[must_use]
+    pub fn host_info(&self) -> HostInfo {
+        self.host_info.clone()
+    }
+
+    #[must_use]
+    pub fn subscribe_global_events(&self) -> broadcast::Receiver<ServerEvent> {
+        self.global_events.subscribe()
+    }
+
+    #[must_use]
+    pub fn subscribe_pane_tap(&self) -> broadcast::Receiver<ServerEvent> {
+        self.pane_tap.subscribe()
+    }
+
+    /// Snapshot live `(pane_id, shell_pid)` pairs for off-lock port polling.
+    #[must_use]
+    pub fn pane_shell_pids(&self) -> Vec<(PaneId, u32)> {
+        let sessions = self.sessions.read();
+        let mut pids = Vec::new();
+        for session in sessions.values() {
+            for pane in session.panes.read().values() {
+                if let Some(pid) = pane.process_id() {
+                    pids.push((pane.id, pid));
+                }
+            }
+        }
+        pids
+    }
+
+    /// Return the latest cached listening TCP ports for pane child processes.
+    #[must_use]
+    pub fn listening_ports(&self) -> Vec<ListeningPort> {
+        self.listening_ports.read().clone()
+    }
+
+    /// Replace the cached listening ports and broadcast
+    /// `ServerEvent::ListeningPortsChanged` only if the list actually changed.
+    pub fn update_listening_ports(&self, ports: Vec<ListeningPort>) -> bool {
+        *self.ports_polled_at.lock() = Some(Instant::now());
+        let mut current = self.listening_ports.write();
+        if *current == ports {
+            return false;
+        }
+        (*current).clone_from(&ports);
+        drop(current);
+        let _ = self
+            .global_events
+            .send(ServerEvent::ListeningPortsChanged { ports });
+        true
+    }
+
+    /// Perform a blocking listening-port scan off the main lock and update the
+    /// cache, broadcasting `ListeningPortsChanged` if changed.
+    pub fn refresh_listening_ports(&self) -> Vec<ListeningPort> {
+        let pane_pids = self.pane_shell_pids();
+        let detected = crate::ports::detect_listening_ports(&pane_pids);
+        self.update_listening_ports(detected.clone());
+        detected
+    }
+
+    /// Refresh listening ports if no scan has completed within `max_age`.
+    pub fn refresh_listening_ports_if_stale(&self, max_age: Duration) -> Vec<ListeningPort> {
+        let is_fresh = self
+            .ports_polled_at
+            .lock()
+            .is_some_and(|at| at.elapsed() < max_age);
+        if is_fresh {
+            self.listening_ports()
+        } else {
+            self.refresh_listening_ports()
+        }
+    }
+
+    /// List bounded relative file paths under a pane's live working directory.
+    pub fn list_directory_files(
+        &self,
+        pane_id: PaneId,
+        max_files: u32,
+    ) -> Result<Vec<String>, RemoteError> {
+        let cwd = self.pane_working_directory(pane_id)?;
+        crate::files::list_directory_files(&cwd, max_files)
+    }
+
+    /// Read up to `max_bytes` (capped at 1 MiB) from a validated relative path
+    /// inside a pane's live working directory.
+    pub fn read_pane_file(
+        &self,
+        pane_id: PaneId,
+        relative_path: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, RemoteError> {
+        let cwd = self.pane_working_directory(pane_id)?;
+        crate::files::read_pane_file(&cwd, relative_path, max_bytes)
+    }
+
+    /// Resolve which session owns `pane_id`.
+    pub fn session_id_for_pane(&self, pane_id: PaneId) -> Result<SessionId, RemoteError> {
+        self.sessions
+            .read()
+            .values()
+            .find_map(|session| {
+                session
+                    .panes
+                    .read()
+                    .contains_key(&pane_id)
+                    .then(|| session.model.read().id)
+            })
+            .ok_or_else(|| {
+                RemoteError::new(ErrorCode::NotFound, format!("pane not found: {pane_id}"))
+            })
+    }
+
+    /// Resolve session name by ID, if it exists.
+    #[must_use]
+    pub fn session_name(&self, session_id: SessionId) -> Option<String> {
+        self.sessions
+            .read()
+            .get(&session_id)
+            .map(|session| session.model.read().name.clone())
+    }
+
+    /// Detailed snapshot of all live sessions for the embedded web gateway.
+    #[must_use]
+    pub fn web_sessions(&self) -> Vec<WebSessionSnapshot> {
+        let mut sessions: Vec<WebSessionSnapshot> = self
+            .sessions
+            .read()
+            .values()
+            .map(|session| session.web_snapshot())
+            .collect();
+        sessions.sort_by(|left, right| left.name.cmp(&right.name));
+        sessions
+    }
+
+    /// Detailed snapshot of a single session for the embedded web gateway.
+    pub fn web_session(
+        &self,
+        selector: &SessionSelector,
+    ) -> Result<WebSessionSnapshot, RemoteError> {
+        Ok(self.resolve(selector)?.web_snapshot())
+    }
+
+    fn notify_workspace_tap(&self, session_id: SessionId) {
+        if self.pane_tap.receiver_count() > 0 {
+            let _ = self
+                .pane_tap
+                .send(ServerEvent::WorkspaceChanged { session_id });
         }
     }
 
@@ -302,6 +528,7 @@ impl DaemonState {
                 request.initial_size,
                 self.replay_bytes_per_pane,
                 events.clone(),
+                self.pane_tap.clone(),
             )
             .map_err(internal_error)?;
             panes.insert(pane_id, pane);
@@ -311,6 +538,8 @@ impl DaemonState {
             model: RwLock::new(model),
             panes: RwLock::new(panes),
             events,
+            pane_tap: self.pane_tap.clone(),
+            created_ms: now_ms(),
             spawn: SpawnTemplate {
                 cwd: request.cwd,
                 command: request.command,
@@ -322,6 +551,7 @@ impl DaemonState {
         let summary = runtime.summary();
         sessions.insert(summary.id, runtime);
         drop(sessions);
+        self.notify_workspace_tap(summary.id);
         self.persist_metadata().map_err(internal_error)?;
         Ok(summary)
     }
@@ -375,6 +605,7 @@ impl DaemonState {
         let _ = session
             .events
             .send(ServerEvent::WorkspaceChanged { session_id });
+        self.notify_workspace_tap(session_id);
         self.persist_metadata().map_err(internal_error)
     }
 
@@ -396,18 +627,20 @@ impl DaemonState {
         for tab_id in tab_ids {
             self.agents.close_for_tab(tab_id);
         }
+        self.notify_workspace_tap(session_id);
         self.persist_metadata().map_err(internal_error)
     }
 
     pub fn prepare_attach(
         &self,
         selector: &SessionSelector,
+        mode: AttachMode,
     ) -> Result<(SessionAttachment, broadcast::Receiver<ServerEvent>), RemoteError> {
         let session = self.resolve(selector)?;
         // Subscribe before taking the snapshot. Sequence cursors let clients
         // discard duplicates that race with snapshot creation.
         let receiver = session.events.subscribe();
-        let attachment = session.attachment().map_err(internal_error)?;
+        let attachment = session.attachment_with_mode(mode).map_err(internal_error)?;
         Ok((attachment, receiver))
     }
 
@@ -429,16 +662,26 @@ impl DaemonState {
         pane.resize(size).map_err(internal_error)
     }
 
+    #[allow(dead_code)]
     pub fn workspace_command(
         &self,
         session_id: SessionId,
         command: WorkspaceCommand,
     ) -> Result<SessionAttachment, RemoteError> {
+        self.workspace_command_with_mode(session_id, command, AttachMode::GhosttyCheckpoint)
+    }
+
+    pub fn workspace_command_with_mode(
+        &self,
+        session_id: SessionId,
+        command: WorkspaceCommand,
+        mode: AttachMode,
+    ) -> Result<SessionAttachment, RemoteError> {
         if let WorkspaceCommand::RenameSession(name) = &command {
             self.rename_session(session_id, name)?;
             return self
                 .resolve(&SessionSelector::Id(session_id))?
-                .attachment()
+                .attachment_with_mode(mode)
                 .map_err(internal_error);
         }
         let session = self.resolve(&SessionSelector::Id(session_id))?;
@@ -448,7 +691,7 @@ impl DaemonState {
             _ => None,
         };
         let attachment = session
-            .apply_command(command, self.replay_bytes_per_pane)
+            .apply_command(command, self.replay_bytes_per_pane, mode)
             .map_err(internal_error)?;
         if let Some(tab_id) = closing_tab {
             self.agents.close_for_tab(tab_id);
@@ -456,6 +699,7 @@ impl DaemonState {
         let _ = session
             .events
             .send(ServerEvent::WorkspaceChanged { session_id });
+        self.notify_workspace_tap(session_id);
         self.persist_metadata().map_err(internal_error)?;
         Ok(attachment)
     }
@@ -511,6 +755,8 @@ struct SessionRuntime {
     model: RwLock<Session>,
     panes: RwLock<HashMap<PaneId, Arc<PaneRuntime>>>,
     events: broadcast::Sender<ServerEvent>,
+    pane_tap: broadcast::Sender<ServerEvent>,
+    created_ms: u64,
     spawn: SpawnTemplate,
     mutation: Mutex<()>,
     /// The tabs and panes closed last, the newest at the end.
@@ -527,7 +773,68 @@ impl SessionRuntime {
         }
     }
 
+    fn web_snapshot(&self) -> WebSessionSnapshot {
+        let model = self.model.read();
+        let panes = self.panes.read();
+        let session_id = model.id;
+        let tabs = model
+            .tabs
+            .iter()
+            .map(|tab| {
+                let mut pane_ids = Vec::new();
+                tab.layout.pane_ids(&mut pane_ids);
+                let tab_panes = pane_ids
+                    .into_iter()
+                    .filter_map(|pane_id| {
+                        let pane = panes.get(&pane_id)?;
+                        let title = model
+                            .pane_name(pane_id)
+                            .map(str::to_owned)
+                            .or_else(|| pane.title())
+                            .or_else(|| pane.running_program())
+                            .unwrap_or_else(|| tab.title.clone());
+                        let cwd = pane
+                            .current_working_directory()
+                            .unwrap_or_else(|| self.spawn.cwd.clone());
+                        Some(WebPaneSnapshot {
+                            pane_id,
+                            session_id,
+                            tab_id: tab.id,
+                            title,
+                            cwd,
+                            program: pane.running_program(),
+                            size: pane.size(),
+                            active: pane_id == tab.focused_pane,
+                        })
+                    })
+                    .collect();
+                WebTabSnapshot {
+                    tab_id: tab.id,
+                    title: tab.title.clone(),
+                    ink: tab.ink,
+                    active: tab.id == model.active_tab,
+                    panes: tab_panes,
+                }
+            })
+            .collect();
+        WebSessionSnapshot {
+            session_id,
+            name: model.name.clone(),
+            active_tab_id: model.active_tab,
+            created_ms: self.created_ms,
+            tabs,
+        }
+    }
+
+    #[allow(dead_code)]
     fn attachment(&self) -> Result<SessionAttachment, crate::pane::PaneError> {
+        self.attachment_with_mode(AttachMode::GhosttyCheckpoint)
+    }
+
+    fn attachment_with_mode(
+        &self,
+        mode: AttachMode,
+    ) -> Result<SessionAttachment, crate::pane::PaneError> {
         let model = self.model.read();
         let panes = self.panes.read();
         let mut pane_ids = Vec::new();
@@ -537,7 +844,7 @@ impl SessionRuntime {
         let attachments = pane_ids
             .into_iter()
             .filter_map(|pane_id| panes.get(&pane_id))
-            .map(|pane| pane.attachment())
+            .map(|pane| pane.attachment_with_mode(mode))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(SessionAttachment {
             session: model.clone(),
@@ -551,6 +858,7 @@ impl SessionRuntime {
         &self,
         command: WorkspaceCommand,
         replay_bytes: usize,
+        mode: AttachMode,
     ) -> Result<SessionAttachment, SessionMutationError> {
         let _mutation = self.mutation.lock();
         match command {
@@ -699,7 +1007,7 @@ impl SessionRuntime {
             }
             WorkspaceCommand::SetTabInk(ink) => self.model.write().set_active_tab_ink(ink)?,
         }
-        Ok(self.attachment()?)
+        Ok(self.attachment_with_mode(mode)?)
     }
 
     fn spawn_pane_in_focused_cwd(
@@ -719,6 +1027,7 @@ impl SessionRuntime {
             self.spawn.size,
             replay_bytes,
             self.events.clone(),
+            self.pane_tap.clone(),
         )
     }
 
@@ -825,6 +1134,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn new_panes_and_tabs_inherit_the_focused_shells_live_working_directory() {
         let state_directory = tempfile::tempdir().expect("state directory");
         let initial_directory = tempfile::tempdir().expect("initial directory");
@@ -882,6 +1192,7 @@ mod tests {
             .apply_command(
                 WorkspaceCommand::SplitPane(SplitAxis::Horizontal),
                 64 * 1024,
+                AttachMode::GhosttyCheckpoint,
             )
             .expect("split pane");
         let inherited = runtime
@@ -898,7 +1209,11 @@ mod tests {
             .expect("change focused shell directory before opening a tab");
         wait_for_cwd(&inherited, &tab_directory);
         runtime
-            .apply_command(WorkspaceCommand::NewTab, 64 * 1024)
+            .apply_command(
+                WorkspaceCommand::NewTab,
+                64 * 1024,
+                AttachMode::GhosttyCheckpoint,
+            )
             .expect("new tab");
         let tab_pane_id = runtime
             .model

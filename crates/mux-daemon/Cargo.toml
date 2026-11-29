@@ -17,8 +17,10 @@ directories.workspace = true
 mux-protocol = { path = "../mux-protocol" }
 mux-acp = { path = "../mux-acp" }
 mux-fleet = { path = "../mux-fleet" }
+mux-hosts = { path = "../mux-hosts" }
 mux-terminal = { path = "../mux-terminal" }
 mux-terminal-ghostty = { path = "../mux-terminal-ghostty", optional = true }
+mux-web = { path = "../mux-web" }
 mux-workspace = { path = "../mux-workspace" }
 parking_lot.workspace = true
 portable-pty.workspace = true
@@ -29,6 +31,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
