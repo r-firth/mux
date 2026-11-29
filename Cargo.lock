@@ -4578,11 +4578,15 @@ dependencies = [
  "mux-acp",
  "mux-client",
  "mux-fleet",
+ "mux-hosts",
  "mux-protocol",
  "mux-terminal",
  "mux-workspace",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
