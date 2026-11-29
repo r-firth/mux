@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr as _;
@@ -8,25 +9,62 @@ use mux_acp::{
     AgentConfigValueSelection, AgentContext, AgentContextKind, AgentPrompt, AgentSessionStatus,
     AgentSpec, AgentTimelineItem,
 };
-use mux_client::{Client, default_state_dir, socket_path};
-use mux_protocol::{CreateSession, ServerEvent, SessionSelector, SpawnCommand};
+use mux_client::Client;
+use mux_protocol::{CreateSession, HostInfo, ServerEvent, SessionSelector, SpawnCommand};
 use mux_terminal::TerminalSize;
 use mux_workspace::{AgentSessionId, Direction, PaneId, SessionId, SplitAxis, WorkspaceCommand};
+use serde::Serialize;
 use tokio::io::AsyncReadExt as _;
 
 mod fleet;
+mod forward;
+mod hosts;
+mod pane_ops;
+mod server;
+mod stdio;
+mod target;
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "muxctl",
-    about = "Drive the Mux workspace daemon: sessions, panes, and the coding agents in them"
+    about = "Drive the Mux workspace daemon: sessions, panes, hosts, tunnels, and coding agents"
 )]
 struct Arguments {
+    /// Override the per-user state directory (for local socket, hosts.json, server-token).
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
 
+    /// Target host: saved alias, Tailscale peer, `~/.ssh/config` alias, or URI
+    /// (`ssh://...`, `mux://...`, `tailscale://...`). Falls back to `MUX_HOST`.
+    #[arg(short = 'H', long, global = true, value_name = "TARGET")]
+    host: Option<String>,
+
+    /// Bearer authentication token for TCP/Tailscale daemons. Falls back to
+    /// `MUX_AUTH_TOKEN`, saved host token, or `<state_dir>/server-token` on loopback.
+    #[arg(long, global = true, value_name = "TOKEN")]
+    auth_token: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Command,
+}
+
+impl fmt::Debug for Arguments {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Arguments")
+            .field("state_dir", &self.state_dir)
+            .field("host", &self.host)
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("json", &self.json)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -56,6 +94,47 @@ enum Command {
         #[arg(long)]
         pane: Option<PaneId>,
     },
+    /// Capture recent plain-text lines from a pane.
+    Capture {
+        session: String,
+        /// Target pane id or prefix (defaults to the focused pane).
+        #[arg(long)]
+        pane: Option<String>,
+        /// Number of recent lines to capture.
+        #[arg(long, default_value_t = 100)]
+        lines: u32,
+    },
+    /// Split a pane horizontally (`right`) or vertically (`down`).
+    Split {
+        session: String,
+        /// Target pane id or prefix to split (defaults to the focused pane).
+        #[arg(long)]
+        pane: Option<String>,
+        /// Direction to place the new pane.
+        #[arg(long, value_enum, default_value_t = pane_ops::SplitDirection::Right)]
+        axis: pane_ops::SplitDirection,
+    },
+    /// Run a command in a pane, optionally waiting for it to finish.
+    Run {
+        session: String,
+        /// Target pane id or prefix (defaults to the focused pane).
+        #[arg(long)]
+        pane: Option<String>,
+        /// Wait for the command to finish (`PaneCommandFinished` / pane exit).
+        #[arg(long)]
+        wait: bool,
+        /// Maximum seconds to wait when `--wait` is set.
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+        /// Command and arguments to execute in the pane.
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Upload a local file to the daemon host's staging directory.
+    Upload {
+        /// Path to the local regular file to upload.
+        local_path: PathBuf,
+    },
     /// Type text into a pane (the focused one unless --pane is given).
     Type {
         session: String,
@@ -77,6 +156,30 @@ enum Command {
     Rename { session: SessionId, name: String },
     /// Kill a live session and all of its PTYs.
     Kill { session: SessionId },
+    /// Bridge raw Mux protocol bytes between stdin/stdout and the local `daemon.sock`
+    /// (used by SSH stdio tunneling; auto-starts local `muxd` if needed).
+    Stdio,
+    /// Manage saved hosts, discover Tailscale/`~/.ssh/config` hosts, and ping remotes.
+    Hosts {
+        #[command(subcommand)]
+        command: Option<hosts::HostsCommand>,
+    },
+    /// List listening TCP ports detected on the daemon host.
+    Ports,
+    /// Forward TCP ports over the Mux connection (`-L` local, `-R` reverse).
+    Forward {
+        /// Local forward: `[bind_addr:]local_port:target_host:target_port` (repeatable).
+        #[arg(short = 'L', long = "local", value_name = "SPEC")]
+        local: Vec<String>,
+        /// Reverse forward: `[bind_addr:]remote_port:local_host:local_port` (repeatable).
+        #[arg(short = 'R', long = "remote", value_name = "SPEC")]
+        reverse: Vec<String>,
+    },
+    /// Inspect local daemon server status or manage `<state_dir>/server-token`.
+    Server {
+        #[command(subcommand)]
+        command: Option<server::ServerCommand>,
+    },
     /// List daemon-owned ACP agent sessions.
     AgentList,
     /// Turn a pane (the focused one unless --pane is given) into an agent pane.
@@ -138,9 +241,6 @@ enum Command {
     Fleet {
         #[command(subcommand)]
         command: Option<fleet::FleetCommand>,
-        /// Print JSON rather than a table.
-        #[arg(long, global = true)]
-        json: bool,
     },
     /// Put Mux's hooks into coding agents, or take them out.
     Hooks {
@@ -156,43 +256,97 @@ enum Command {
     },
 }
 
+#[derive(Serialize)]
+struct HealthOutput<'a> {
+    healthy: bool,
+    daemon_pid: u32,
+    host_info: &'a HostInfo,
+    target: &'a str,
+}
+
 #[tokio::main]
 #[allow(clippy::too_many_lines)] // Flat CLI dispatch is clearer than one wrapper per subcommand.
 async fn main() -> Result<()> {
     let arguments = Arguments::parse();
-    // These two need no daemon: a hook must never fail its agent, and
-    // hooks are installed whether or not Mux is running.
+    let json = arguments.json;
+
+    // Commands that need no daemon connection upfront.
     let command = match arguments.command {
         Command::Hook { agent, event } => {
             mux_client::hook::run(&agent, event.as_deref()).await;
             return Ok(());
         }
         Command::Hooks { command } => return fleet::hooks(command),
+        Command::Stdio => {
+            let (state_dir, socket) = target::resolve_local_paths(
+                arguments.state_dir.as_deref(),
+                std::env::var_os("MUX_SOCKET").as_deref(),
+            )?;
+            return stdio::run(&state_dir, &socket).await;
+        }
+        Command::Hosts { command } => {
+            let (state_dir, socket) = target::resolve_local_paths(
+                arguments.state_dir.as_deref(),
+                std::env::var_os("MUX_SOCKET").as_deref(),
+            )?;
+            let auth_token = target::effective_auth_token(arguments.auth_token.as_deref());
+            return hosts::run(command, &state_dir, &socket, auth_token.as_deref(), json).await;
+        }
+        Command::Server { command } => {
+            let (state_dir, socket) = target::resolve_local_paths(
+                arguments.state_dir.as_deref(),
+                std::env::var_os("MUX_SOCKET").as_deref(),
+            )?;
+            return server::run(command, &state_dir, &socket, json).await;
+        }
         command => command,
     };
-    // Inside a pane, the daemon that owns the pane; else the user's own.
-    let socket = match (arguments.state_dir, std::env::var_os("MUX_SOCKET")) {
-        (Some(state_dir), _) => socket_path(&state_dir),
-        (None, Some(socket)) if !socket.is_empty() => PathBuf::from(socket),
-        (None, _) => socket_path(
-            &default_state_dir().context("could not determine a per-user state directory")?,
-        ),
-    };
-    let mut client = Client::connect(&socket, "muxctl")
+
+    // Resolve local state_dir/socket and optional remote `-H`/`MUX_HOST` target.
+    let (state_dir, local_socket) = target::resolve_local_paths(
+        arguments.state_dir.as_deref(),
+        std::env::var_os("MUX_SOCKET").as_deref(),
+    )?;
+    let host_arg = target::effective_host_arg(arguments.host.as_deref());
+    let auth_token = target::effective_auth_token(arguments.auth_token.as_deref());
+    let resolved = target::resolve_target(
+        host_arg.as_deref(),
+        auth_token.as_deref(),
+        &state_dir,
+        &local_socket,
+    )
+    .await?;
+
+    let mut client = Client::connect_target(&resolved.transport, "muxctl")
         .await
-        .with_context(|| format!("connect to daemon at {}", socket.display()))?;
+        .with_context(|| format!("connect to daemon at {}", resolved.display))?;
 
     match command {
         Command::Health => {
             client.health().await?;
-            println!("muxd {} is healthy", client.daemon_pid());
+            if json {
+                let out = HealthOutput {
+                    healthy: true,
+                    daemon_pid: client.daemon_pid(),
+                    host_info: client.host_info(),
+                    target: &resolved.display,
+                };
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("muxd {} is healthy", client.daemon_pid());
+            }
         }
         Command::List => {
-            for session in client.list_sessions().await? {
-                println!(
-                    "{}\t{}\t{} panes",
-                    session.id, session.name, session.pane_count
-                );
+            let sessions = client.list_sessions().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&sessions)?);
+            } else {
+                for session in sessions {
+                    println!(
+                        "{}\t{}\t{} panes",
+                        session.id, session.name, session.pane_count
+                    );
+                }
             }
         }
         Command::New {
@@ -219,10 +373,14 @@ async fn main() -> Result<()> {
                     initial_size: TerminalSize::default(),
                 })
                 .await?;
-            println!(
-                "{}\t{}\t{} panes",
-                session.id, session.name, session.pane_count
-            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&session)?);
+            } else {
+                println!(
+                    "{}\t{}\t{} panes",
+                    session.id, session.name, session.pane_count
+                );
+            }
         }
         Command::Inspect { session } => {
             let attachment = client.attach(parse_session_selector(&session)).await?;
@@ -230,6 +388,61 @@ async fn main() -> Result<()> {
         }
         Command::Attach { session, pane } => {
             attach(&mut client, parse_session_selector(&session), pane).await?;
+        }
+        Command::Capture {
+            session,
+            pane,
+            lines,
+        } => {
+            pane_ops::run_capture(
+                &mut client,
+                parse_session_selector(&session),
+                pane.as_deref(),
+                lines,
+                json,
+            )
+            .await?;
+        }
+        Command::Split {
+            session,
+            pane,
+            axis,
+        } => {
+            pane_ops::run_split(
+                &mut client,
+                parse_session_selector(&session),
+                pane.as_deref(),
+                axis,
+                json,
+            )
+            .await?;
+        }
+        Command::Run {
+            session,
+            pane,
+            wait,
+            timeout_secs,
+            command,
+        } => {
+            pane_ops::run_command_cli(
+                &mut client,
+                parse_session_selector(&session),
+                pane.as_deref(),
+                wait,
+                timeout_secs,
+                &command,
+                json,
+            )
+            .await?;
+        }
+        Command::Upload { local_path } => {
+            pane_ops::run_upload(&mut client, &local_path, json).await?;
+        }
+        Command::Ports => {
+            forward::run_ports(&mut client, json).await?;
+        }
+        Command::Forward { local, reverse } => {
+            forward::run_forward(&mut client, &local, &reverse, json).await?;
         }
         Command::Type {
             session,
@@ -267,26 +480,61 @@ async fn main() -> Result<()> {
             // The input is sent unacknowledged; a request after it returns
             // once the daemon has taken it.
             client.health().await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "pane_id": pane_id,
+                        "sent": true,
+                    }))?
+                );
+            }
         }
         Command::Do { session, action } => {
             let attachment = client.attach(parse_session_selector(&session)).await?;
-            client
+            let updated = client
                 .workspace_command(attachment.session.id, action.command())
                 .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            }
         }
         Command::RenameTab { session, name } => {
             let attachment = client.attach(parse_session_selector(&session)).await?;
-            client
+            let updated = client
                 .workspace_command(attachment.session.id, WorkspaceCommand::RenameTab(name))
                 .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            }
         }
         Command::Rename { session, name } => {
             client.rename_session(session, name.clone()).await?;
-            println!("session renamed to {name}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "name": name,
+                    }))?
+                );
+            } else {
+                println!("session renamed to {name}");
+            }
         }
         Command::Kill { session } => {
             client.kill_session(session).await?;
-            println!("session killed");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "killed": true,
+                    }))?
+                );
+            } else {
+                println!("session killed");
+            }
         }
         Command::AgentList => {
             println!(
@@ -313,7 +561,11 @@ async fn main() -> Result<()> {
             };
             let spec = agent.spec().resolve_runtime_environment();
             let agent = client.start_agent_for_pane(spec, pane_id, cwd).await?;
-            println!("{}", agent.id);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&agent)?);
+            } else {
+                println!("{}", agent.id);
+            }
         }
         Command::AgentWait {
             session,
@@ -321,6 +573,15 @@ async fn main() -> Result<()> {
             timeout_secs,
         } => {
             agent_wait(&mut client, session, turns, timeout_secs).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "idle": true,
+                    }))?
+                );
+            }
         }
         Command::AgentNew { cwd } => {
             let cwd = cwd.unwrap_or(std::env::current_dir()?);
@@ -350,19 +611,59 @@ async fn main() -> Result<()> {
                     },
                 )
                 .await?;
-            println!("prompt accepted");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "accepted": true,
+                    }))?
+                );
+            } else {
+                println!("prompt accepted");
+            }
         }
         Command::AgentCancel { session } => {
             client.cancel_agent(session).await?;
-            println!("cancel requested");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "cancelled": true,
+                    }))?
+                );
+            } else {
+                println!("cancel requested");
+            }
         }
         Command::AgentLogin { session, method } => {
             client.authenticate_agent(session, method).await?;
-            println!("authentication started");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "authentication_started": true,
+                    }))?
+                );
+            } else {
+                println!("authentication started");
+            }
         }
         Command::AgentMode { session, mode } => {
             client.set_agent_mode(session, mode).await?;
-            println!("mode update requested");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "mode_updated": true,
+                    }))?
+                );
+            } else {
+                println!("mode update requested");
+            }
         }
         Command::AgentConfig {
             session,
@@ -376,14 +677,38 @@ async fn main() -> Result<()> {
                 AgentConfigValueSelection::Choice(value)
             };
             client.set_agent_config(session, config, value).await?;
-            println!("configuration update requested");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "config_updated": true,
+                    }))?
+                );
+            } else {
+                println!("configuration update requested");
+            }
         }
         Command::AgentEnd { session } => {
             client.close_agent(session).await?;
-            println!("agent session ended");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session,
+                        "ended": true,
+                    }))?
+                );
+            } else {
+                println!("agent session ended");
+            }
         }
-        Command::Fleet { command, json } => fleet::run(&mut client, command, json).await?,
-        Command::Hook { .. } | Command::Hooks { .. } => unreachable!("handled before connecting"),
+        Command::Fleet { command } => fleet::run(&mut client, command, json).await?,
+        Command::Hook { .. }
+        | Command::Hooks { .. }
+        | Command::Stdio
+        | Command::Hosts { .. }
+        | Command::Server { .. } => unreachable!("handled before connecting"),
     }
     Ok(())
 }
@@ -563,4 +888,158 @@ fn parse_session_selector(value: &str) -> SessionSelector {
         |_| SessionSelector::Name(value.to_owned()),
         SessionSelector::Id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_host_auth_token_and_json_flags_across_commands() {
+        let parsed = Arguments::try_parse_from([
+            "muxctl",
+            "-H",
+            "studio",
+            "--auth-token",
+            "secret-tok",
+            "--json",
+            "health",
+        ])
+        .expect("parse health");
+        assert_eq!(parsed.host.as_deref(), Some("studio"));
+        assert_eq!(parsed.auth_token.as_deref(), Some("secret-tok"));
+        assert!(parsed.json);
+        assert!(matches!(parsed.command, Command::Health));
+        assert!(!format!("{parsed:?}").contains("secret-tok"));
+
+        // Global flags also work after the subcommand.
+        let fleet = Arguments::try_parse_from(["muxctl", "fleet", "list", "--json", "-H", "dev"])
+            .expect("parse fleet");
+        assert!(fleet.json);
+        assert_eq!(fleet.host.as_deref(), Some("dev"));
+        assert!(matches!(fleet.command, Command::Fleet { .. }));
+    }
+
+    #[test]
+    fn parses_forward_hosts_and_server_subcommands() {
+        let fwd = Arguments::try_parse_from([
+            "muxctl",
+            "forward",
+            "-L",
+            "3000:localhost:3000",
+            "-L",
+            "[::1]:8080:127.0.0.1:80",
+            "-R",
+            "9000:localhost:9000",
+            "--json",
+        ])
+        .expect("parse forward");
+        assert!(fwd.json);
+        let Command::Forward { local, reverse } = fwd.command else {
+            panic!("expected Forward");
+        };
+        assert_eq!(
+            local,
+            vec!["3000:localhost:3000", "[::1]:8080:127.0.0.1:80"]
+        );
+        assert_eq!(reverse, vec!["9000:localhost:9000"]);
+
+        let add = Arguments::try_parse_from([
+            "muxctl",
+            "hosts",
+            "add",
+            "studio",
+            "mux://100.64.0.2:7878",
+            "--label",
+            "Studio",
+            "--token",
+            "tok",
+            "--ink",
+            "2",
+            "--compat-ssh",
+            "--json",
+        ])
+        .expect("parse hosts add");
+        assert!(add.json);
+        assert!(matches!(
+            add.command,
+            Command::Hosts {
+                command: Some(hosts::HostsCommand::Add {
+                    ink: Some(2),
+                    compat_ssh: true,
+                    ..
+                })
+            }
+        ));
+
+        let srv = Arguments::try_parse_from(["muxctl", "server", "token", "--rotate", "--json"])
+            .expect("server token");
+        assert!(srv.json);
+        assert!(matches!(
+            srv.command,
+            Command::Server {
+                command: Some(server::ServerCommand::Token { rotate: true })
+            }
+        ));
+
+        let stdio = Arguments::try_parse_from(["muxctl", "stdio"]).expect("stdio");
+        assert!(matches!(stdio.command, Command::Stdio));
+
+        let ports = Arguments::try_parse_from(["muxctl", "ports", "--json"]).expect("ports");
+        assert!(ports.json);
+        assert!(matches!(ports.command, Command::Ports));
+    }
+
+    #[test]
+    fn parses_rex_parity_pane_and_upload_subcommands() {
+        let run = Arguments::try_parse_from([
+            "muxctl",
+            "run",
+            "main",
+            "--pane",
+            "abcd",
+            "--wait",
+            "--timeout-secs",
+            "30",
+            "--",
+            "cargo",
+            "test",
+            "--lib",
+        ])
+        .expect("parse run");
+        let Command::Run {
+            session,
+            pane,
+            wait,
+            timeout_secs,
+            command,
+        } = run.command
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(session, "main");
+        assert_eq!(pane.as_deref(), Some("abcd"));
+        assert!(wait);
+        assert_eq!(timeout_secs, 30);
+        assert_eq!(command, vec!["cargo", "test", "--lib"]);
+
+        let split = Arguments::try_parse_from(["muxctl", "split", "main", "--axis", "down"])
+            .expect("parse split");
+        assert!(matches!(
+            split.command,
+            Command::Split {
+                axis: pane_ops::SplitDirection::Down,
+                ..
+            }
+        ));
+
+        let cap = Arguments::try_parse_from(["muxctl", "capture", "main", "--lines", "200"])
+            .expect("parse capture");
+        assert!(matches!(cap.command, Command::Capture { lines: 200, .. }));
+
+        let upload = Arguments::try_parse_from(["muxctl", "upload", "/tmp/a.txt", "--json"])
+            .expect("upload");
+        assert!(upload.json);
+        assert!(matches!(upload.command, Command::Upload { .. }));
+    }
 }

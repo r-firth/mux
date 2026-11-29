@@ -177,52 +177,7 @@ pub async fn run(client: &mut Client, command: Option<FleetCommand>, json: bool)
             timeout_secs,
             force,
         } => {
-            let agent = resolve(client, &pane).await?;
-            if !agent.state.is_live() {
-                bail!(
-                    "the {} in that pane has ended{}",
-                    agent.kind.name(),
-                    agent
-                        .resume_command()
-                        .map(|command| format!("; pick it up with `{command}`"))
-                        .unwrap_or_default()
-                );
-            }
-            if agent.state == FleetState::Blocked && !force {
-                bail!(
-                    "{} is waiting on an answer{}; a prompt typed now would land in its question. \
-                     Answer it, or pass --force",
-                    agent.kind.name(),
-                    agent
-                        .message
-                        .as_deref()
-                        .map(|message| format!(" ({message})"))
-                        .unwrap_or_default()
-                );
-            }
-            let text = text.join(" ");
-            client.write_input(agent.pane_id, typed(&text)).await?;
-            // Sent apart from the text, as a key pressed after a paste is.
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            client.write_input(agent.pane_id, b"\r".to_vec()).await?;
-            if and_wait {
-                let reached = wait(
-                    client,
-                    Some(agent.pane_id),
-                    Until::Settled,
-                    true,
-                    timeout_secs,
-                )
-                .await?;
-                report_wait(reached.as_deref(), json)?;
-            } else {
-                // A `wait` run straight after must find the agent at work on
-                // this, not still as it was before it.
-                taken_up(client, &agent).await?;
-                if !json {
-                    println!("sent to {}", agent.kind.name());
-                }
-            }
+            prompt_agent(client, &pane, &text, and_wait, timeout_secs, force, json).await?;
         }
         FleetCommand::Read { pane, lines } => {
             let pane_id = match pane.parse::<PaneId>() {
@@ -230,7 +185,19 @@ pub async fn run(client: &mut Client, command: Option<FleetCommand>, json: bool)
                 Ok(pane_id) => pane_id,
                 Err(_) => resolve(client, &pane).await?.pane_id,
             };
-            println!("{}", client.pane_text(pane_id, lines).await?);
+            let text = client.pane_text(pane_id, lines).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "pane_id": pane_id,
+                        "lines": lines,
+                        "text": text,
+                    }))?
+                );
+            } else {
+                println!("{text}");
+            }
         }
         FleetCommand::Events => loop {
             if let ServerEvent::Fleet(event) = client.next_event().await? {
@@ -251,6 +218,15 @@ pub async fn run(client: &mut Client, command: Option<FleetCommand>, json: bool)
                 bail!("that {} is still running", agent.kind.name());
             }
             client.forget_fleet_agent(agent.pane_id).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "pane_id": agent.pane_id,
+                        "forgotten": true,
+                    }))?
+                );
+            }
         }
     }
     Ok(())
@@ -258,6 +234,73 @@ pub async fn run(client: &mut Client, command: Option<FleetCommand>, json: bool)
 
 /// The agent a pane argument names: a pane id, the start of one, or
 /// `this` for the pane muxctl was run in.
+async fn prompt_agent(
+    client: &mut Client,
+    pane: &str,
+    text: &[String],
+    and_wait: bool,
+    timeout_secs: u64,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    let agent = resolve(client, pane).await?;
+    if !agent.state.is_live() {
+        bail!(
+            "the {} in that pane has ended{}",
+            agent.kind.name(),
+            agent
+                .resume_command()
+                .map(|command| format!("; pick it up with `{command}`"))
+                .unwrap_or_default()
+        );
+    }
+    if agent.state == FleetState::Blocked && !force {
+        bail!(
+            "{} is waiting on an answer{}; a prompt typed now would land in its question. \
+             Answer it, or pass --force",
+            agent.kind.name(),
+            agent
+                .message
+                .as_deref()
+                .map(|message| format!(" ({message})"))
+                .unwrap_or_default()
+        );
+    }
+    let text = text.join(" ");
+    client.write_input(agent.pane_id, typed(&text)).await?;
+    // Sent apart from the text, as a key pressed after a paste is.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    client.write_input(agent.pane_id, b"\r".to_vec()).await?;
+    if and_wait {
+        let reached = wait(
+            client,
+            Some(agent.pane_id),
+            Until::Settled,
+            true,
+            timeout_secs,
+        )
+        .await?;
+        report_wait(reached.as_deref(), json)?;
+    } else {
+        // A `wait` run straight after must find the agent at work on
+        // this, not still as it was before it.
+        taken_up(client, &agent).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "pane_id": agent.pane_id,
+                    "agent": agent.kind.name(),
+                    "sent": true,
+                }))?
+            );
+        } else {
+            println!("sent to {}", agent.kind.name());
+        }
+    }
+    Ok(())
+}
+
 async fn resolve(client: &mut Client, pane: &str) -> Result<FleetAgent> {
     let wanted = if pane == "this" || pane == "." {
         std::env::var("MUX_PANE_ID").context("`this` only means something inside a Mux pane")?
