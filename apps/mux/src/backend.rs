@@ -648,6 +648,11 @@ impl BackendConnection {
                 // were lost.
                 self.publish_fleet(events).await
             }
+            ServerEvent::TunnelOpened { .. }
+            | ServerEvent::TunnelData { .. }
+            | ServerEvent::TunnelClosed { .. }
+            | ServerEvent::ListeningPortsChanged { .. }
+            | ServerEvent::ClipboardSet { .. } => Ok(()),
         }
     }
 }

@@ -1,48 +1,161 @@
-//! GUI-facing client for the local workspace daemon.
+//! Transport-agnostic client for local and remote Mux daemons.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub mod hook;
+pub mod transport;
+
+pub use transport::TransportTarget;
 
 use directories::ProjectDirs;
 use mux_acp::{AgentConfigValueSelection, AgentPrompt, AgentSessionSnapshot, AgentSpec};
 use mux_protocol::{
-    ClientHello, ClientMessage, CodecError, CreateSession, FrameReader, PROTOCOL_VERSION,
-    RemoteError, Request, Response, RunningProgram, ServerEvent, ServerMessage, SessionAttachment,
-    SessionSelector, SessionSummary, UNACKNOWLEDGED_REQUEST_ID, read_frame, write_frame,
+    AttachMode, ClientCapability, ClientHello, ClientMessage, CodecError, CreateSession,
+    FrameReader, HostInfo, ListeningPort, PROTOCOL_VERSION, RemoteError, Request, Response,
+    RunningProgram, ServerEvent, ServerMessage, SessionAttachment, SessionSelector, SessionSummary,
+    UNACKNOWLEDGED_REQUEST_ID, read_frame, validate_relative_pane_path, validate_stage_filename,
+    write_frame,
 };
 use mux_terminal::{TerminalError, TerminalSize};
 use mux_workspace::{AgentSessionId, PaneId, SessionId, WorkspaceCommand};
 use thiserror::Error;
-use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::process::Command;
+
+use crate::transport::{
+    BoxedWriter, ChildGuard, TransportConnection, connect_child_command, connect_transport,
+};
+
+/// Chunk size used by [`Client::stage_file_from_path`], kept well below
+/// [`mux_protocol::MAX_FRAME_LENGTH`] so uploads never starve interactive frames.
+pub const STAGE_FILE_CHUNK_SIZE: usize = 256 * 1024;
 
 pub struct Client {
     reader: FrameReader<ServerMessage>,
-    writer: OwnedWriteHalf,
+    writer: BoxedWriter,
+    _child: Option<ChildGuard>,
     next_request_id: u64,
+    next_upload_id: u64,
     pending_events: VecDeque<ServerEvent>,
     next_output_sequence: HashMap<PaneId, u64>,
     desynced_session: Option<SessionId>,
     daemon_pid: u32,
+    host_info: HostInfo,
 }
 
 impl Client {
+    /// Connect to a local daemon over its Unix domain socket using default
+    /// desktop capabilities.
     pub async fn connect(socket_path: &Path, client_name: &str) -> Result<Self, ClientError> {
-        let stream = UnixStream::connect(socket_path).await?;
-        let (mut reader, mut writer) = stream.into_split();
-        write_frame(
-            &mut writer,
-            &ClientMessage::Hello(ClientHello {
-                protocol_version: PROTOCOL_VERSION,
-                client_name: client_name.to_owned(),
-            }),
+        Self::connect_target(
+            &TransportTarget::Unix(socket_path.to_path_buf()),
+            client_name,
         )
-        .await?;
-        let hello: ServerMessage = read_frame(&mut reader).await?;
-        let ServerMessage::Hello(hello) = hello else {
-            return Err(ClientError::ExpectedHello);
+        .await
+    }
+
+    /// Connect to a local or remote daemon described by [`TransportTarget`]
+    /// using default desktop capabilities.
+    pub async fn connect_target(
+        target: &TransportTarget,
+        client_name: &str,
+    ) -> Result<Self, ClientError> {
+        Self::connect_target_with_capabilities(
+            target,
+            client_name,
+            ClientCapability::desktop_defaults(),
+        )
+        .await
+    }
+
+    /// Connect to a [`TransportTarget`] with an explicit capability list.
+    pub async fn connect_target_with_capabilities(
+        target: &TransportTarget,
+        client_name: &str,
+        capabilities: Vec<ClientCapability>,
+    ) -> Result<Self, ClientError> {
+        let connection = connect_transport(target).await?;
+        let hello = ClientHello::new(client_name)
+            .with_capabilities(capabilities)
+            .with_auth_token(target.auth_token().map(str::to_owned));
+        Self::handshake(connection, hello).await
+    }
+
+    /// Connect over any bidirectional async stream (useful for tests and
+    /// WebSocket adapters) using default desktop capabilities.
+    pub async fn connect_stream<S>(stream: S, client_name: &str) -> Result<Self, ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_stream_with_hello(stream, ClientHello::new(client_name)).await
+    }
+
+    /// Connect over any bidirectional async stream with a custom [`ClientHello`].
+    pub async fn connect_stream_with_hello<S>(
+        stream: S,
+        hello: ClientHello,
+    ) -> Result<Self, ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (reader, writer) = tokio::io::split(stream);
+        Self::connect_parts(reader, writer, hello).await
+    }
+
+    /// Connect over arbitrary separate read and write halves (such as pipe
+    /// pairs or split WebSocket byte streams).
+    pub async fn connect_parts<R, W>(
+        reader: R,
+        writer: W,
+        hello: ClientHello,
+    ) -> Result<Self, ClientError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let connection = TransportConnection {
+            reader: Box::pin(reader),
+            writer: Box::pin(writer),
+            child: None,
+        };
+        Self::handshake(connection, hello).await
+    }
+
+    /// Spawn a child process whose stdin/stdout speak the framed Mux protocol
+    /// and complete the handshake. The child is killed when the client drops.
+    pub async fn connect_stdio_command(
+        command: Command,
+        hello: ClientHello,
+    ) -> Result<Self, ClientError> {
+        let connection = connect_child_command(command)?;
+        Self::handshake(connection, hello).await
+    }
+
+    async fn handshake(
+        mut connection: TransportConnection,
+        hello: ClientHello,
+    ) -> Result<Self, ClientError> {
+        if let Err(error) = write_frame(&mut connection.writer, &ClientMessage::Hello(hello)).await
+        {
+            return Err(enrich_handshake_error(error, connection.child.as_mut()).await);
+        }
+        let message: ServerMessage = match read_frame(&mut connection.reader).await {
+            Ok(message) => message,
+            Err(error) => {
+                return Err(enrich_handshake_error(error, connection.child.as_mut()).await);
+            }
+        };
+        let hello = match message {
+            ServerMessage::Hello(hello) => hello,
+            ServerMessage::Response {
+                response: Err(remote),
+                ..
+            } => return Err(ClientError::Remote(remote)),
+            ServerMessage::Response { .. } | ServerMessage::Event(_) => {
+                return Err(ClientError::ExpectedHello);
+            }
         };
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err(ClientError::ProtocolMismatch {
@@ -53,19 +166,39 @@ impl Client {
         }
 
         Ok(Self {
-            reader: FrameReader::spawn(reader),
-            writer,
+            reader: FrameReader::spawn(connection.reader),
+            writer: connection.writer,
+            _child: connection.child,
             next_request_id: 1,
+            next_upload_id: 1,
             pending_events: VecDeque::new(),
             next_output_sequence: HashMap::new(),
             desynced_session: None,
             daemon_pid: hello.daemon_pid,
+            host_info: hello.host_info,
         })
     }
 
     #[must_use]
     pub const fn daemon_pid(&self) -> u32 {
         self.daemon_pid
+    }
+
+    /// Host metadata and capabilities received in the daemon's [`mux_protocol::ServerHello`].
+    #[must_use]
+    pub const fn host_info(&self) -> &HostInfo {
+        &self.host_info
+    }
+
+    /// Re-query the daemon's [`HostInfo`] over the wire and update the cached copy.
+    pub async fn refresh_host_info(&mut self) -> Result<HostInfo, ClientError> {
+        match self.request(Request::HostInfo).await? {
+            Response::HostInfo(info) => {
+                self.host_info = info.clone();
+                Ok(info)
+            }
+            response => Err(ClientError::UnexpectedResponse(Box::new(response))),
+        }
     }
 
     pub async fn health(&mut self) -> Result<(), ClientError> {
@@ -126,7 +259,19 @@ impl Client {
         &mut self,
         session: SessionSelector,
     ) -> Result<SessionAttachment, ClientError> {
-        match self.request(Request::AttachSession { session }).await? {
+        self.attach_with_mode(session, AttachMode::GhosttyCheckpoint)
+            .await
+    }
+
+    pub async fn attach_with_mode(
+        &mut self,
+        session: SessionSelector,
+        mode: AttachMode,
+    ) -> Result<SessionAttachment, ClientError> {
+        match self
+            .request(Request::AttachSession { session, mode })
+            .await?
+        {
             Response::Attached(attachment) => {
                 let next_output_sequence = attachment_output_sequences(&attachment)?;
                 self.pending_events.clear();
@@ -339,6 +484,203 @@ impl Client {
         }
     }
 
+    /// List listening TCP ports detected on the daemon host.
+    pub async fn list_listening_ports(&mut self) -> Result<Vec<ListeningPort>, ClientError> {
+        match self.request(Request::ListListeningPorts).await? {
+            Response::ListeningPorts(ports) => Ok(ports),
+            response => Err(ClientError::UnexpectedResponse(Box::new(response))),
+        }
+    }
+
+    /// Open a forward TCP tunnel from the daemon host to `target_host:target_port`.
+    pub async fn open_tunnel(
+        &mut self,
+        tunnel_id: u64,
+        target_host: String,
+        target_port: u16,
+    ) -> Result<(), ClientError> {
+        expect_acknowledgement(
+            self.request(Request::OpenTunnel {
+                tunnel_id,
+                target_host,
+                target_port,
+            })
+            .await?,
+            &Response::Ack,
+        )
+    }
+
+    /// Stream raw bytes into an open tunnel without waiting for a response.
+    pub async fn send_tunnel_data(
+        &mut self,
+        tunnel_id: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), ClientError> {
+        write_frame(
+            &mut self.writer,
+            &ClientMessage::Request {
+                request_id: UNACKNOWLEDGED_REQUEST_ID,
+                request: Request::TunnelData { tunnel_id, bytes },
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Close an open tunnel.
+    pub async fn close_tunnel(&mut self, tunnel_id: u64) -> Result<(), ClientError> {
+        expect_acknowledgement(
+            self.request(Request::CloseTunnel { tunnel_id }).await?,
+            &Response::Ack,
+        )
+    }
+
+    /// Start a reverse TCP forward listener on the daemon host and return the
+    /// actual bound port.
+    pub async fn start_reverse_forward(
+        &mut self,
+        forward_id: u64,
+        bind_addr: String,
+        bind_port: u16,
+    ) -> Result<u16, ClientError> {
+        match self
+            .request(Request::StartReverseForward {
+                forward_id,
+                bind_addr,
+                bind_port,
+            })
+            .await?
+        {
+            Response::ReverseForwardStarted { bound_port } => Ok(bound_port),
+            response => Err(ClientError::UnexpectedResponse(Box::new(response))),
+        }
+    }
+
+    /// Stop an active reverse TCP forward listener on the daemon host.
+    pub async fn stop_reverse_forward(&mut self, forward_id: u64) -> Result<(), ClientError> {
+        expect_acknowledgement(
+            self.request(Request::StopReverseForward { forward_id })
+                .await?,
+            &Response::Ack,
+        )
+    }
+
+    /// Upload a single chunk of a staged file. Returns `Ok(None)` when
+    /// `done == false` and `Ok(Some(staged_path))` when `done == true`.
+    pub async fn stage_file(
+        &mut self,
+        upload_id: u64,
+        filename: String,
+        chunk: Vec<u8>,
+        done: bool,
+    ) -> Result<Option<PathBuf>, ClientError> {
+        validate_stage_filename(&filename).map_err(ClientError::Remote)?;
+        let response = self
+            .request(Request::StageFile {
+                upload_id,
+                filename,
+                chunk,
+                done,
+            })
+            .await?;
+        if done {
+            match response {
+                Response::StagedFile { path } => Ok(Some(path)),
+                other => Err(ClientError::UnexpectedResponse(Box::new(other))),
+            }
+        } else {
+            expect_acknowledgement(response, &Response::Ack)?;
+            Ok(None)
+        }
+    }
+
+    /// Stream a local regular file to the daemon in safe chunks bounded by
+    /// [`STAGE_FILE_CHUNK_SIZE`], returning the remote staged file path.
+    pub async fn stage_file_from_path(&mut self, path: &Path) -> Result<PathBuf, ClientError> {
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "staged file path must end in a valid UTF-8 filename",
+                )
+            })?
+            .to_owned();
+        validate_stage_filename(&filename).map_err(ClientError::Remote)?;
+
+        let mut file = tokio::fs::File::open(path).await?;
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged path must be a regular file",
+            )
+            .into());
+        }
+
+        let upload_id = self.next_upload_id;
+        self.next_upload_id += 1;
+
+        let mut current = read_chunk(&mut file, STAGE_FILE_CHUNK_SIZE).await?;
+        if current.is_empty() {
+            return self
+                .stage_file(upload_id, filename, Vec::new(), true)
+                .await?
+                .ok_or_else(|| ClientError::UnexpectedResponse(Box::new(Response::Ack)));
+        }
+
+        loop {
+            let next = read_chunk(&mut file, STAGE_FILE_CHUNK_SIZE).await?;
+            if next.is_empty() {
+                return self
+                    .stage_file(upload_id, filename, current, true)
+                    .await?
+                    .ok_or_else(|| ClientError::UnexpectedResponse(Box::new(Response::Ack)));
+            }
+            let _ = self
+                .stage_file(upload_id, filename.clone(), current, false)
+                .await?;
+            current = next;
+        }
+    }
+
+    /// List up to `max_files` relative paths under a pane's working directory.
+    pub async fn list_directory_files(
+        &mut self,
+        pane_id: PaneId,
+        max_files: u32,
+    ) -> Result<Vec<String>, ClientError> {
+        match self
+            .request(Request::ListDirectoryFiles { pane_id, max_files })
+            .await?
+        {
+            Response::DirectoryFiles(files) => Ok(files),
+            response => Err(ClientError::UnexpectedResponse(Box::new(response))),
+        }
+    }
+
+    /// Read up to `max_bytes` from a file relative to a pane's working directory.
+    pub async fn read_pane_file(
+        &mut self,
+        pane_id: PaneId,
+        relative_path: String,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, ClientError> {
+        validate_relative_pane_path(&relative_path).map_err(ClientError::Remote)?;
+        match self
+            .request(Request::ReadPaneFile {
+                pane_id,
+                relative_path,
+                max_bytes,
+            })
+            .await?
+        {
+            Response::FileBytes(bytes) => Ok(bytes),
+            response => Err(ClientError::UnexpectedResponse(Box::new(response))),
+        }
+    }
+
     pub async fn prompt_agent(
         &mut self,
         session_id: AgentSessionId,
@@ -544,7 +886,12 @@ impl Client {
             | ServerEvent::PaneCommandFinished { .. }
             | ServerEvent::PaneCommandStarted { .. }
             | ServerEvent::PaneSecretInput { .. }
-            | ServerEvent::Fleet(_)) => Some(event),
+            | ServerEvent::Fleet(_)
+            | ServerEvent::TunnelOpened { .. }
+            | ServerEvent::TunnelData { .. }
+            | ServerEvent::TunnelClosed { .. }
+            | ServerEvent::ListeningPortsChanged { .. }
+            | ServerEvent::ClipboardSet { .. }) => Some(event),
         }
     }
 
@@ -580,7 +927,12 @@ fn attachment_supersedes_event(event: &ServerEvent, session_id: SessionId) -> bo
         | ServerEvent::PaneCommandFinished { .. }
         | ServerEvent::PaneCommandStarted { .. }
         | ServerEvent::PaneSecretInput { .. }
-        | ServerEvent::Fleet(_) => false,
+        | ServerEvent::Fleet(_)
+        | ServerEvent::TunnelOpened { .. }
+        | ServerEvent::TunnelData { .. }
+        | ServerEvent::TunnelClosed { .. }
+        | ServerEvent::ListeningPortsChanged { .. }
+        | ServerEvent::ClipboardSet { .. } => false,
     }
 }
 
@@ -634,6 +986,34 @@ fn handle_unacknowledged_response(
     expect_acknowledgement(response.map_err(ClientError::Remote)?, &Response::Ack)
 }
 
+async fn enrich_handshake_error(error: CodecError, child: Option<&mut ChildGuard>) -> ClientError {
+    if let Some(child) = child {
+        let stderr = child.finish_stderr().await;
+        if !stderr.is_empty() {
+            return ClientError::Transport(format!("{error} (stderr: {stderr})"));
+        }
+    }
+    ClientError::Codec(error)
+}
+
+async fn read_chunk<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>, io::Error> {
+    let mut buffer = Vec::new();
+    let mut scratch = vec![0_u8; max_len.min(64 * 1024)];
+    while buffer.len() < max_len {
+        let remaining = max_len - buffer.len();
+        let limit = remaining.min(scratch.len());
+        let read = reader.read(&mut scratch[..limit]).await?;
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&scratch[..read]);
+    }
+    Ok(buffer)
+}
+
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error("daemon connection failed: {0}")]
@@ -642,6 +1022,10 @@ pub enum ClientError {
     Codec(#[from] CodecError),
     #[error("daemon rejected the request: {0}")]
     Remote(#[from] RemoteError),
+    #[error("invalid transport configuration: {0}")]
+    InvalidTransport(String),
+    #[error("transport failed: {0}")]
+    Transport(String),
     #[error("daemon did not begin with a hello message")]
     ExpectedHello,
     #[error("daemon sent an unexpected hello message")]
@@ -670,11 +1054,38 @@ pub enum ClientError {
 mod tests {
     use super::*;
     use mux_protocol::{
-        ClientMessage, PaneAttachment, ServerHello, ServerMessage, read_frame, write_frame,
+        ClientMessage, ErrorCode, PaneAttachment, ServerCapability, ServerHello, ServerMessage,
+        constant_time_eq, read_frame, write_frame,
     };
     use mux_terminal::{EngineDescriptor, TerminalAttachment};
     use mux_workspace::Session;
-    use tokio::net::UnixListener;
+    use tokio::net::{TcpListener, UnixListener};
+
+    fn test_host_info() -> HostInfo {
+        HostInfo::local(
+            "test-host-id",
+            "test-host",
+            vec![
+                ServerCapability::GhosttyCheckpoint,
+                ServerCapability::VtReplay,
+                ServerCapability::PortForwarding,
+                ServerCapability::ReversePortForwarding,
+                ServerCapability::FileStaging,
+                ServerCapability::PaneFiles,
+                ServerCapability::ClipboardSync,
+                ServerCapability::Fleet,
+                ServerCapability::Acp,
+            ],
+        )
+    }
+
+    fn test_server_hello(protocol_version: u16) -> ServerHello {
+        ServerHello {
+            protocol_version,
+            daemon_pid: 42,
+            host_info: test_host_info(),
+        }
+    }
 
     fn test_attachment(session: Session, pane_id: PaneId, next_sequence: u64) -> SessionAttachment {
         SessionAttachment {
@@ -713,10 +1124,7 @@ mod tests {
         assert!(matches!(hello, ClientMessage::Hello(_)));
         write_frame(
             &mut stream,
-            &ServerMessage::Hello(ServerHello {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_pid: 42,
-            }),
+            &ServerMessage::Hello(test_server_hello(PROTOCOL_VERSION)),
         )
         .await
         .expect("write server hello");
@@ -808,10 +1216,7 @@ mod tests {
         let _: ClientMessage = read_frame(&mut stream).await.expect("read client hello");
         write_frame(
             &mut stream,
-            &ServerMessage::Hello(ServerHello {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_pid: 42,
-            }),
+            &ServerMessage::Hello(test_server_hello(PROTOCOL_VERSION)),
         )
         .await
         .expect("write server hello");
@@ -911,10 +1316,7 @@ mod tests {
             assert!(matches!(hello, ClientMessage::Hello(_)));
             write_frame(
                 &mut stream,
-                &ServerMessage::Hello(ServerHello {
-                    protocol_version: PROTOCOL_VERSION - 1,
-                    daemon_pid: 42,
-                }),
+                &ServerMessage::Hello(test_server_hello(PROTOCOL_VERSION - 1)),
             )
             .await
             .expect("write server hello");
@@ -947,10 +1349,7 @@ mod tests {
             assert!(matches!(hello, ClientMessage::Hello(_)));
             write_frame(
                 &mut stream,
-                &ServerMessage::Hello(ServerHello {
-                    protocol_version: PROTOCOL_VERSION,
-                    daemon_pid: 42,
-                }),
+                &ServerMessage::Hello(test_server_hello(PROTOCOL_VERSION)),
             )
             .await
             .expect("write server hello");
@@ -1116,5 +1515,554 @@ mod tests {
         assert_eq!(client.next_output_sequence.get(&new_pane), Some(&4));
         assert_eq!(client.next_output_sequence.get(&followed), Some(&1));
         server.await.expect("fake daemon task");
+    }
+
+    #[test]
+    fn transport_target_debug_redacts_auth_token_and_validates_ssh_targets() {
+        let tcp = TransportTarget::Tcp {
+            addr: "100.64.0.1:4444".to_owned(),
+            auth_token: Some("top-secret-token".to_owned()),
+        };
+        let rendered = format!("{tcp:?}");
+        assert!(!rendered.contains("top-secret-token"));
+        assert!(rendered.contains("[REDACTED]"));
+
+        // SSH flag injection attempts must be rejected.
+        for bad_dest in [
+            "",
+            "-oProxyCommand=id",
+            "-Jjump",
+            "host with space",
+            "host\nnewline",
+            "host\0null",
+        ] {
+            assert!(
+                transport::validate_ssh_target(bad_dest, &[], None).is_err(),
+                "expected destination {bad_dest:?} to be rejected"
+            );
+        }
+        assert!(
+            transport::validate_ssh_target("dev@box", &["--".to_owned()], None).is_err(),
+            "'--' inside ssh_args must be rejected"
+        );
+        assert!(
+            transport::validate_ssh_target("dev@box", &["-p\n22".to_owned()], None).is_err(),
+            "control chars in ssh_args must be rejected"
+        );
+        assert!(
+            transport::validate_ssh_target("dev@box", &[], Some("   ")).is_err(),
+            "blank remote command must be rejected"
+        );
+
+        let command = transport::build_ssh_command(
+            "dev@buildbox.ts.net",
+            &["-p".to_owned(), "2222".to_owned()],
+            None,
+        )
+        .expect("valid ssh command");
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-T",
+                "-e",
+                "none",
+                "-p",
+                "2222",
+                "--",
+                "dev@buildbox.ts.net",
+                "muxctl stdio",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_transport_enforces_bearer_token_during_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback tcp");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let expected_token = "tailnet-bearer-secret";
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept tcp");
+                let ClientMessage::Hello(hello) =
+                    read_frame(&mut stream).await.expect("read hello")
+                else {
+                    panic!("expected hello");
+                };
+                let authorized = hello.auth_token.as_deref().is_some_and(|token| {
+                    constant_time_eq(token.as_bytes(), expected_token.as_bytes())
+                });
+                if !authorized {
+                    write_frame(
+                        &mut stream,
+                        &ServerMessage::Response {
+                            request_id: UNACKNOWLEDGED_REQUEST_ID,
+                            response: Err(RemoteError::new(
+                                ErrorCode::Unauthorized,
+                                "invalid bearer token",
+                            )),
+                        },
+                    )
+                    .await
+                    .expect("write auth error");
+                    continue;
+                }
+                write_frame(
+                    &mut stream,
+                    &ServerMessage::Hello(test_server_hello(PROTOCOL_VERSION)),
+                )
+                .await
+                .expect("write server hello");
+                let ClientMessage::Request {
+                    request_id,
+                    request: Request::HostInfo,
+                } = read_frame(&mut stream).await.expect("read host_info")
+                else {
+                    panic!("expected HostInfo request");
+                };
+                let mut refreshed = test_host_info();
+                refreshed.hostname = "updated-host".to_owned();
+                write_frame(
+                    &mut stream,
+                    &ServerMessage::Response {
+                        request_id,
+                        response: Ok(Response::HostInfo(refreshed)),
+                    },
+                )
+                .await
+                .expect("write refreshed host info");
+            }
+        });
+
+        let bad_target = TransportTarget::Tcp {
+            addr: addr.clone(),
+            auth_token: Some("wrong-token".to_owned()),
+        };
+        let Err(err) = Client::connect_target(&bad_target, "tcp-client").await else {
+            panic!("unauthorized tcp client must be rejected");
+        };
+        assert!(matches!(
+            err,
+            ClientError::Remote(RemoteError {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ));
+
+        let good_target = TransportTarget::Tcp {
+            addr,
+            auth_token: Some(expected_token.to_owned()),
+        };
+        let mut client = Client::connect_target(&good_target, "tcp-client")
+            .await
+            .expect("authorized tcp client");
+        assert_eq!(client.host_info().hostname, "test-host");
+        let refreshed = client.refresh_host_info().await.expect("refresh host info");
+        assert_eq!(refreshed.hostname, "updated-host");
+        assert_eq!(client.host_info().hostname, "updated-host");
+        server.await.expect("tcp server task");
+    }
+
+    #[tokio::test]
+    async fn stdio_command_transport_surfaces_child_stderr_on_handshake_failure() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo 'ssh: permission denied' >&2; exit 255"]);
+        let Err(err) = Client::connect_stdio_command(command, ClientHello::new("stdio-test")).await
+        else {
+            panic!("exiting child must fail handshake");
+        };
+        match err {
+            ClientError::Transport(message) => {
+                assert!(
+                    message.contains("permission denied"),
+                    "unexpected transport error: {message}"
+                );
+            }
+            other => panic!("expected ClientError::Transport with stderr, got {other:?}"),
+        }
+    }
+
+    async fn respond<S: AsyncWrite + Unpin>(stream: &mut S, request_id: u64, response: Response) {
+        write_frame(
+            stream,
+            &ServerMessage::Response {
+                request_id,
+                response: Ok(response),
+            },
+        )
+        .await
+        .expect("write response");
+    }
+
+    async fn serve_v13_tunnels_and_ports(
+        mut stream: tokio::io::DuplexStream,
+        pane_id: PaneId,
+        vt_attachment: SessionAttachment,
+    ) {
+        let ClientMessage::Hello(hello) = read_frame(&mut stream).await.expect("client hello")
+        else {
+            panic!("expected hello");
+        };
+        assert!(hello.has_capability(ClientCapability::VtReplay));
+        write_frame(
+            &mut stream,
+            &ServerMessage::Hello(test_server_hello(PROTOCOL_VERSION)),
+        )
+        .await
+        .expect("server hello");
+
+        let ClientMessage::Request {
+            request_id,
+            request: Request::AttachSession { mode, .. },
+        } = read_frame(&mut stream).await.expect("attach")
+        else {
+            panic!("expected attach");
+        };
+        assert_eq!(mode, AttachMode::VtReplay);
+        respond(&mut stream, request_id, Response::Attached(vt_attachment)).await;
+
+        let ClientMessage::Request {
+            request_id,
+            request: Request::ListListeningPorts,
+        } = read_frame(&mut stream).await.expect("ports")
+        else {
+            panic!("expected ListListeningPorts");
+        };
+        respond(
+            &mut stream,
+            request_id,
+            Response::ListeningPorts(vec![ListeningPort {
+                port: 3000,
+                bind_addr: "127.0.0.1".to_owned(),
+                pid: Some(99),
+                process_name: Some("vite".to_owned()),
+                pane_id: Some(pane_id),
+            }]),
+        )
+        .await;
+
+        let ClientMessage::Request {
+            request_id,
+            request: Request::OpenTunnel { tunnel_id: 1, .. },
+        } = read_frame(&mut stream).await.expect("open tunnel")
+        else {
+            panic!("expected OpenTunnel");
+        };
+        respond(&mut stream, request_id, Response::Ack).await;
+
+        let ClientMessage::Request {
+            request_id: data_id,
+            request:
+                Request::TunnelData {
+                    tunnel_id: 1,
+                    bytes,
+                },
+        } = read_frame(&mut stream).await.expect("tunnel data")
+        else {
+            panic!("expected TunnelData");
+        };
+        assert_eq!(data_id, UNACKNOWLEDGED_REQUEST_ID);
+        assert_eq!(bytes, b"GET / HTTP/1.1\r\n");
+
+        let ClientMessage::Request {
+            request_id,
+            request: Request::CloseTunnel { tunnel_id: 1 },
+        } = read_frame(&mut stream).await.expect("close tunnel")
+        else {
+            panic!("expected CloseTunnel");
+        };
+        respond(&mut stream, request_id, Response::Ack).await;
+
+        let ClientMessage::Request {
+            request_id,
+            request: Request::StartReverseForward { forward_id: 5, .. },
+        } = read_frame(&mut stream).await.expect("start reverse")
+        else {
+            panic!("expected StartReverseForward");
+        };
+        respond(
+            &mut stream,
+            request_id,
+            Response::ReverseForwardStarted { bound_port: 41_234 },
+        )
+        .await;
+
+        let ClientMessage::Request {
+            request_id,
+            request: Request::StopReverseForward { forward_id: 5 },
+        } = read_frame(&mut stream).await.expect("stop reverse")
+        else {
+            panic!("expected StopReverseForward");
+        };
+        respond(&mut stream, request_id, Response::Ack).await;
+
+        serve_v13_files_and_events(&mut stream, pane_id).await;
+    }
+
+    async fn serve_v13_files_and_events(stream: &mut tokio::io::DuplexStream, pane_id: PaneId) {
+        let ClientMessage::Request {
+            request_id,
+            request: Request::ListDirectoryFiles { max_files: 50, .. },
+        } = read_frame(stream).await.expect("list files")
+        else {
+            panic!("expected ListDirectoryFiles");
+        };
+        respond(
+            stream,
+            request_id,
+            Response::DirectoryFiles(vec!["src/lib.rs".to_owned()]),
+        )
+        .await;
+
+        let ClientMessage::Request {
+            request_id,
+            request: Request::ReadPaneFile { relative_path, .. },
+        } = read_frame(stream).await.expect("read file")
+        else {
+            panic!("expected ReadPaneFile");
+        };
+        assert_eq!(relative_path, "src/lib.rs");
+        respond(
+            stream,
+            request_id,
+            Response::FileBytes(b"pub fn hi() {}\n".to_vec()),
+        )
+        .await;
+
+        for event in [
+            ServerEvent::TunnelOpened {
+                tunnel_id: 10,
+                forward_id: 5,
+                peer: "127.0.0.1:50000".to_owned(),
+            },
+            ServerEvent::TunnelData {
+                tunnel_id: 10,
+                bytes: b"ping".to_vec(),
+            },
+            ServerEvent::TunnelClosed {
+                tunnel_id: 10,
+                reason: None,
+            },
+            ServerEvent::ListeningPortsChanged { ports: Vec::new() },
+            ServerEvent::ClipboardSet {
+                pane_id,
+                text: "hello clipboard".to_owned(),
+            },
+        ] {
+            write_frame(stream, &ServerMessage::Event(event))
+                .await
+                .expect("write event");
+        }
+    }
+
+    #[tokio::test]
+    async fn duplex_stream_supports_vt_replay_tunnels_ports_and_pane_files() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let pane_id = PaneId::new();
+        let session = Session::with_panes("remote", &[pane_id]).expect("session");
+        let session_id = session.id;
+        let vt_attachment = test_attachment(session, pane_id, 1);
+
+        let server = tokio::spawn(serve_v13_tunnels_and_ports(
+            server_stream,
+            pane_id,
+            vt_attachment,
+        ));
+
+        let mut client = Client::connect_stream(client_stream, "duplex-test")
+            .await
+            .expect("connect duplex");
+        let attached = client
+            .attach_with_mode(SessionSelector::Id(session_id), AttachMode::VtReplay)
+            .await
+            .expect("attach vt replay");
+        assert_eq!(attached.panes[0].attach_mode(), AttachMode::VtReplay);
+
+        let ports = client.list_listening_ports().await.expect("list ports");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, 3000);
+
+        client
+            .open_tunnel(1, "127.0.0.1".to_owned(), 3000)
+            .await
+            .expect("open tunnel");
+        client
+            .send_tunnel_data(1, b"GET / HTTP/1.1\r\n".to_vec())
+            .await
+            .expect("send tunnel data");
+        client.close_tunnel(1).await.expect("close tunnel");
+
+        let bound = client
+            .start_reverse_forward(5, "127.0.0.1".to_owned(), 0)
+            .await
+            .expect("start reverse");
+        assert_eq!(bound, 41_234);
+        client.stop_reverse_forward(5).await.expect("stop reverse");
+
+        let files = client
+            .list_directory_files(pane_id, 50)
+            .await
+            .expect("list dir files");
+        assert_eq!(files, vec!["src/lib.rs"]);
+
+        assert!(
+            client
+                .read_pane_file(pane_id, "../secret".to_owned(), 1024)
+                .await
+                .is_err()
+        );
+        let bytes = client
+            .read_pane_file(pane_id, "src/lib.rs".to_owned(), 1024)
+            .await
+            .expect("read pane file");
+        assert_eq!(bytes, b"pub fn hi() {}\n");
+
+        assert!(matches!(
+            client.next_event().await.expect("opened"),
+            ServerEvent::TunnelOpened { tunnel_id: 10, .. }
+        ));
+        assert!(matches!(
+            client.next_event().await.expect("data"),
+            ServerEvent::TunnelData { tunnel_id: 10, .. }
+        ));
+        assert!(matches!(
+            client.next_event().await.expect("closed"),
+            ServerEvent::TunnelClosed { tunnel_id: 10, .. }
+        ));
+        assert!(matches!(
+            client.next_event().await.expect("ports changed"),
+            ServerEvent::ListeningPortsChanged { .. }
+        ));
+        assert_eq!(
+            client.next_event().await.expect("clipboard"),
+            ServerEvent::ClipboardSet {
+                pane_id,
+                text: "hello clipboard".to_owned(),
+            }
+        );
+
+        server.await.expect("duplex server task");
+    }
+
+    async fn serve_staged_uploads(mut stream: tokio::io::DuplexStream, expected_multi: Vec<u8>) {
+        let _: ClientMessage = read_frame(&mut stream).await.expect("hello");
+        write_frame(
+            &mut stream,
+            &ServerMessage::Hello(test_server_hello(PROTOCOL_VERSION)),
+        )
+        .await
+        .expect("server hello");
+
+        let ClientMessage::Request {
+            request_id,
+            request:
+                Request::StageFile {
+                    upload_id: first_id,
+                    filename,
+                    chunk,
+                    done,
+                },
+        } = read_frame(&mut stream).await.expect("empty chunk")
+        else {
+            panic!("expected StageFile");
+        };
+        assert_eq!(filename, "empty.txt");
+        assert!(chunk.is_empty());
+        assert!(done);
+        respond(
+            &mut stream,
+            request_id,
+            Response::StagedFile {
+                path: PathBuf::from("/tmp/staged/empty.txt"),
+            },
+        )
+        .await;
+
+        let mut reassembled = Vec::new();
+        let mut chunk_count = 0_usize;
+        loop {
+            let ClientMessage::Request {
+                request_id,
+                request:
+                    Request::StageFile {
+                        upload_id,
+                        filename,
+                        chunk,
+                        done,
+                    },
+            } = read_frame(&mut stream).await.expect("multi chunk")
+            else {
+                panic!("expected StageFile");
+            };
+            assert_ne!(upload_id, first_id);
+            assert_eq!(filename, "payload.bin");
+            assert!(chunk.len() <= STAGE_FILE_CHUNK_SIZE);
+            reassembled.extend_from_slice(&chunk);
+            chunk_count += 1;
+            let response = if done {
+                Response::StagedFile {
+                    path: PathBuf::from("/tmp/staged/payload.bin"),
+                }
+            } else {
+                Response::Ack
+            };
+            respond(&mut stream, request_id, response).await;
+            if done {
+                break;
+            }
+        }
+        assert_eq!(chunk_count, 3);
+        assert_eq!(reassembled, expected_multi);
+    }
+
+    #[tokio::test]
+    async fn stage_file_from_path_chunks_large_and_empty_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let empty_path = dir.path().join("empty.txt");
+        tokio::fs::write(&empty_path, b"")
+            .await
+            .expect("write empty");
+
+        let multi_path = dir.path().join("payload.bin");
+        let expected_bytes: Vec<u8> = (0..=(STAGE_FILE_CHUNK_SIZE * 2 + 17))
+            .map(|idx| u8::try_from(idx % 251).expect("mod 251 fits in u8"))
+            .collect();
+        tokio::fs::write(&multi_path, &expected_bytes)
+            .await
+            .expect("write multi");
+
+        let (client_stream, server_stream) = tokio::io::duplex(1024 * 1024);
+        let server = tokio::spawn(serve_staged_uploads(server_stream, expected_bytes));
+
+        let mut client = Client::connect_stream(client_stream, "stage-test")
+            .await
+            .expect("connect");
+        let empty_staged = client
+            .stage_file_from_path(&empty_path)
+            .await
+            .expect("stage empty");
+        assert_eq!(empty_staged, PathBuf::from("/tmp/staged/empty.txt"));
+
+        let multi_staged = client
+            .stage_file_from_path(&multi_path)
+            .await
+            .expect("stage multi");
+        assert_eq!(multi_staged, PathBuf::from("/tmp/staged/payload.bin"));
+
+        assert!(
+            client
+                .stage_file(99, "../evil.sh".to_owned(), b"x".to_vec(), true)
+                .await
+                .is_err()
+        );
+
+        server.await.expect("stage server task");
     }
 }

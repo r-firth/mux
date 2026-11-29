@@ -1898,6 +1898,11 @@ impl MuxApp {
                 }
             }
             ServerEvent::Fleet(event) => self.apply_fleet_event(event),
+            ServerEvent::TunnelOpened { .. }
+            | ServerEvent::TunnelData { .. }
+            | ServerEvent::TunnelClosed { .. }
+            | ServerEvent::ListeningPortsChanged { .. }
+            | ServerEvent::ClipboardSet { .. } => {}
         }
         Ok(())
     }

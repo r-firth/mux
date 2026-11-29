@@ -61,7 +61,7 @@ fn build_vendored() -> PathBuf {
     command
         .current_dir(&native_dir)
         .args(["build", "install", "-Doptimize=ReleaseFast"]);
-    if let Some(target) = zig_macos_target(&cargo_target) {
+    if let Some(target) = zig_target(&cargo_target) {
         command.arg(format!("-Dtarget={target}"));
     }
     let status = command
@@ -73,10 +73,14 @@ fn build_vendored() -> PathBuf {
     prefix
 }
 
-fn zig_macos_target(cargo_target: &str) -> Option<&'static str> {
+fn zig_target(cargo_target: &str) -> Option<&'static str> {
     match cargo_target {
         "aarch64-apple-darwin" => Some("aarch64-macos"),
         "x86_64-apple-darwin" => Some("x86_64-macos"),
+        "x86_64-unknown-linux-gnu" => Some("x86_64-linux-gnu"),
+        "aarch64-unknown-linux-gnu" => Some("aarch64-linux-gnu"),
+        "x86_64-unknown-linux-musl" => Some("x86_64-linux-musl"),
+        "aarch64-unknown-linux-musl" => Some("aarch64-linux-musl"),
         _ => None,
     }
 }

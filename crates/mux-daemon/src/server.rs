@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mux_protocol::{
-    ClientHello, ClientMessage, CodecError, FrameReader, PROTOCOL_VERSION, Request, Response,
-    ServerEvent, ServerHello, ServerMessage, UNACKNOWLEDGED_REQUEST_ID, read_frame, write_frame,
+    ClientHello, ClientMessage, CodecError, ErrorCode, FrameReader, HostInfo, PROTOCOL_VERSION,
+    RemoteError, Request, Response, ServerEvent, ServerHello, ServerMessage,
+    UNACKNOWLEDGED_REQUEST_ID, read_frame, write_frame,
 };
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
@@ -143,6 +144,7 @@ async fn handle_connection(
     let ClientMessage::Hello(ClientHello {
         protocol_version,
         client_name,
+        ..
     }) = hello
     else {
         return Err(ConnectionError::ExpectedHello);
@@ -153,6 +155,7 @@ async fn handle_connection(
         &ServerMessage::Hello(ServerHello {
             protocol_version: PROTOCOL_VERSION,
             daemon_pid: std::process::id(),
+            host_info: HostInfo::local("local", "localhost", Vec::new()),
         }),
     )
     .await?;
@@ -272,7 +275,7 @@ where
         Request::CreateSession(request) => {
             state.create_session(request).map(Response::SessionCreated)
         }
-        Request::AttachSession { session } => match state.prepare_attach(&session) {
+        Request::AttachSession { session, .. } => match state.prepare_attach(&session) {
             Ok((attachment, receiver)) => {
                 let session_id = attachment.session.id;
                 *subscription = Some((session_id, receiver));
@@ -370,6 +373,23 @@ where
         Request::PaneText { pane_id, lines } => {
             state.pane_text(pane_id, lines).map(Response::PaneText)
         }
+        Request::HostInfo => Ok(Response::HostInfo(HostInfo::local(
+            "local",
+            "localhost",
+            Vec::new(),
+        ))),
+        Request::ListListeningPorts
+        | Request::OpenTunnel { .. }
+        | Request::TunnelData { .. }
+        | Request::CloseTunnel { .. }
+        | Request::StartReverseForward { .. }
+        | Request::StopReverseForward { .. }
+        | Request::StageFile { .. }
+        | Request::ListDirectoryFiles { .. }
+        | Request::ReadPaneFile { .. } => Err(RemoteError::new(
+            ErrorCode::Unsupported,
+            "request is not yet implemented by this daemon",
+        )),
     };
 
     if unacknowledged_input && response == Ok(Response::Ack) {
