@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#111110">
+  <meta name="color-scheme" content="dark">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>mux</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- Auth Gate (shown only when daemon requires bearer auth) -->
+  <section id="auth-gate" class="auth-gate hidden" aria-label="Authentication">
+    <div class="auth-slab">
+      <div class="auth-brand">
+        <canvas id="auth-matrix" width="120" height="36" aria-label="mux"></canvas>
+        <span class="auth-subtitle">tailnet workspace</span>
+      </div>
+      <p class="auth-copy">Enter your daemon bearer token to connect to this Mux host.</p>
+      <form id="auth-form" class="auth-form" autocomplete="off">
+        <label class="sr-only" for="auth-token-input">Bearer token</label>
+        <div class="input-row">
+          <input id="auth-token-input" type="password" inputmode="text" autocapitalize="none" spellcheck="false" placeholder="mux_…" required>
+          <button type="button" id="auth-reveal-btn" class="btn-ghost" aria-label="Show token">show</button>
+        </div>
+        <div id="auth-error" class="auth-error hidden" role="alert"></div>
+        <button type="submit" class="btn-primary">Connect</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main Mobile PWA Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <canvas id="brand-matrix" class="brand-matrix" width="84" height="27" aria-label="mux"></canvas>
+        <span id="host-pill" class="host-pill" title="Connected host">host</span>
+      </div>
+      <div class="topbar-right">
+        <span id="conn-pill" class="conn-pill conn-connecting" role="status">
+          <span class="conn-dot"></span>
+          <span id="conn-text">connecting…</span>
+        </span>
+        <button id="notify-btn" class="icon-btn" type="button" title="Toggle waiting agent notifications" aria-label="Notifications" aria-pressed="false">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 3a4.5 4.5 0 0 0-4.5 4.5v2.6L4 12.6v1.2h12v-1.2l-1.5-2.5V7.5A4.5 4.5 0 0 0 10 3Z"/>
+            <path d="M8.3 15.6a1.9 1.9 0 0 0 3.4 0"/>
+          </svg>
+        </button>
+        <button id="logout-btn" class="icon-btn hidden" type="button" title="Sign out" aria-label="Sign out">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 4H5a1.5 1.5 0 0 0-1.5 1.5v9A1.5 1.5 0 0 0 5 16h3"/>
+            <path d="M12.5 13.5 16 10l-3.5-3.5"/>
+            <path d="M16 10H8"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-stage">
+      <!-- FLEET VIEW (Default home) -->
+      <section id="view-fleet" class="view active" aria-label="Agent Fleet">
+        <div class="section-bar">
+          <div class="fleet-summary">
+            <span id="fleet-waiting-chip" class="waiting-chip hidden">0 waiting</span>
+            <span id="fleet-total-label" class="muted-label">0 agents</span>
+          </div>
+          <div class="filter-pills" role="tablist" aria-label="Filter agents">
+            <button type="button" class="pill active" data-filter="all">All</button>
+            <button type="button" class="pill" data-filter="waiting">Waiting</button>
+            <button type="button" class="pill" data-filter="working">Working</button>
+            <button type="button" class="pill" data-filter="done">Done</button>
+          </div>
+        </div>
+        <div id="fleet-list" class="card-stack"></div>
+      </section>
+
+      <!-- SESSIONS & TELEPORT VIEW -->
+      <section id="view-sessions" class="view" aria-label="Sessions and Tailnet Hosts">
+        <div class="block-header">
+          <span class="block-title">TAILNET PEERS</span>
+          <button id="refresh-hosts-btn" type="button" class="btn-mini">refresh</button>
+        </div>
+        <div id="hosts-list" class="peer-strip"></div>
+
+        <div class="block-header">
+          <span class="block-title">SESSIONS</span>
+          <button id="new-session-toggle" type="button" class="btn-mini accent">+ new session</button>
+        </div>
+        <form id="new-session-form" class="slab-form hidden" autocomplete="off">
+          <input id="new-session-name" type="text" placeholder="session name (e.g. api-refactor)" autocapitalize="none" spellcheck="false">
+          <input id="new-session-cwd" type="text" placeholder="working directory (optional, e.g. ~/src/mux)" autocapitalize="none" spellcheck="false">
+          <div class="slab-form-actions">
+            <button type="button" id="new-session-cancel" class="btn-ghost">Cancel</button>
+            <button type="submit" class="btn-primary compact">Create</button>
+          </div>
+        </form>
+        <div id="sessions-list" class="card-stack"></div>
+      </section>
+
+      <!-- INTERACTIVE TOUCH TERMINAL VIEW -->
+      <section id="view-terminal" class="view view-terminal" aria-label="Terminal">
+        <div class="term-toolbar">
+          <div class="term-pane-select-wrap">
+            <select id="term-pane-select" class="term-pane-select" aria-label="Select pane"></select>
+          </div>
+          <div class="term-toolbar-right">
+            <span id="term-dims" class="term-dims">80×24</span>
+            <button id="font-dec-btn" type="button" class="btn-mini" aria-label="Decrease font size">A-</button>
+            <button id="font-inc-btn" type="button" class="btn-mini" aria-label="Increase font size">A+</button>
+          </div>
+        </div>
+        <div id="term-stage" class="term-stage">
+          <canvas id="term-canvas" class="term-canvas"></canvas>
+          <textarea
+            id="term-input"
+            class="term-input"
+            autocapitalize="off"
+            autocomplete="off"
+            autocorrect="off"
+            spellcheck="false"
+            enterkeyhint="send"
+            aria-label="Terminal keyboard input"
+          ></textarea>
+          <button id="term-jump-bottom" type="button" class="jump-bottom hidden">↓ live</button>
+        </div>
+        <div id="term-accessory" class="term-accessory" role="toolbar" aria-label="Terminal accessory keys">
+          <button type="button" class="acc-key" data-seq="esc">Esc</button>
+          <button type="button" class="acc-key" data-seq="tab">Tab</button>
+          <button type="button" class="acc-key acc-latch" id="acc-ctrl-btn" data-seq="ctrl" aria-pressed="false">Ctrl</button>
+          <button type="button" class="acc-key" data-seq="up" aria-label="Up">↑</button>
+          <button type="button" class="acc-key" data-seq="down" aria-label="Down">↓</button>
+          <button type="button" class="acc-key" data-seq="left" aria-label="Left">←</button>
+          <button type="button" class="acc-key" data-seq="right" aria-label="Right">→</button>
+          <button type="button" class="acc-key acc-warn" data-seq="ctrl-c">^C</button>
+          <button type="button" class="acc-key" data-seq="ctrl-p">^P</button>
+          <button type="button" class="acc-key acc-accent" data-seq="enter">↵</button>
+          <button type="button" class="acc-key" data-seq="paste">Paste</button>
+        </div>
+      </section>
+
+      <!-- LISTENING PORTS VIEW -->
+      <section id="view-ports" class="view" aria-label="Listening Ports">
+        <div class="block-header">
+          <span class="block-title">LISTENING TCP PORTS</span>
+          <button id="refresh-ports-btn" type="button" class="btn-mini">refresh</button>
+        </div>
+        <div id="ports-list" class="card-stack"></div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button type="button" class="nav-btn active" data-view="fleet">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="6" height="6" rx="1.2"/>
+            <rect x="11" y="3" width="6" height="6" rx="1.2"/>
+            <rect x="3" y="11" width="6" height="6" rx="1.2"/>
+            <rect x="11" y="11" width="6" height="6" rx="1.2"/>
+          </svg>
+          <span id="nav-waiting-badge" class="nav-badge hidden">0</span>
+        </span>
+        <span>Fleet</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="sessions">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="14" height="12" rx="1.8"/>
+            <path d="M9.5 4v12"/>
+            <path d="M9.5 10H17"/>
+          </svg>
+        </span>
+        <span>Sessions</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="terminal">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="3.5" width="15" height="13" rx="1.8"/>
+            <path d="m6 8 2.8 2L6 12"/>
+            <path d="M10.5 12H14"/>
+          </svg>
+        </span>
+        <span>Terminal</span>
+      </button>
+      <button type="button" class="nav-btn" data-view="ports">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="5.5" cy="10" r="2.2"/>
+            <circle cx="14.5" cy="5.5" r="2.2"/>
+            <circle cx="14.5" cy="14.5" r="2.2"/>
+            <path d="M7.5 9l5-2.5M7.5 11l5 2.5"/>
+          </svg>
+        </span>
+        <span>Ports</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/terminal.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
