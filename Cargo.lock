@@ -4410,6 +4410,7 @@ dependencies = [
  "mux-client",
  "mux-daemon",
  "mux-fleet",
+ "mux-hosts",
  "mux-protocol",
  "mux-terminal",
  "mux-terminal-ghostty",
