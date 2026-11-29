@@ -137,24 +137,22 @@ async fn dispatch_mock_request<S>(
 ) where
     S: AsyncWrite + Unpin,
 {
-    if let Request::WriteInput { pane_id, .. } = request {
+    if let Request::WriteInput { pane_id, bytes } = request {
+        let mut output = b"done\n".to_vec();
+        let sent = String::from_utf8_lossy(&bytes);
+        if let Some(marker_start) = sent.find("__MUX_DONE_")
+            && let Some(colon_rel) = sent[marker_start..].find(':')
+        {
+            let prefix = &sent[marker_start..=(marker_start + colon_rel)];
+            output.extend_from_slice(format!("{prefix}0__\n").as_bytes());
+        }
         let _ = write_frame(
             stream,
             &ServerMessage::Event(ServerEvent::PaneOutput {
                 session_id: fixtures.session_id,
                 pane_id,
                 sequence: 1,
-                bytes: b"done\n".to_vec(),
-            }),
-        )
-        .await;
-        let _ = write_frame(
-            stream,
-            &ServerMessage::Event(ServerEvent::PaneCommandFinished {
-                session_id: fixtures.session_id,
-                pane_id,
-                program: "echo".to_owned(),
-                seconds: 0,
+                bytes: output,
             }),
         )
         .await;
@@ -291,8 +289,9 @@ async fn cli_json_commands_and_stdio_proxy_work_against_unix_daemon() {
     .await;
     assert!(ok);
     let ran: Value = serde_json::from_str(&stdout).expect("run json");
-    assert_eq!(ran["program"], "echo");
-    assert_eq!(ran["output"], "done\n");
+    assert_eq!(ran["waited"], true);
+    assert_eq!(ran["exit"]["code"], 0);
+    assert_eq!(ran["output"], "done");
 
     // upload --json
     let upload_file = dir.path().join("report.txt");

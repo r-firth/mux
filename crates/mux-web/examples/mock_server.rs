@@ -1,7 +1,7 @@
 //! Standalone dev/mock HTTP + WebSocket server hosting the embedded Mux Mobile PWA.
 //!
 //! Usage:
-//!   `cargo run --manifest-path crates/mux-web/Cargo.toml --example mock_server -- [--bind 127.0.0.1:7878] [--token secret]`
+//!   `cargo run --manifest-path crates/mux-web/Cargo.toml --example mock_server -- [--bind 127.0.0.1:4801] [--token secret]`
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use mux_web::{WebServer, WebServerConfig};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bind_str =
-        std::env::var("MUX_WEB_BIND").unwrap_or_else(|_| "127.0.0.1:7878".to_owned());
+        std::env::var("MUX_WEB_BIND").unwrap_or_else(|_| "127.0.0.1:4801".to_owned());
     let mut token = std::env::var("MUX_WEB_TOKEN").ok();
 
     let mut args = std::env::args().skip(1);

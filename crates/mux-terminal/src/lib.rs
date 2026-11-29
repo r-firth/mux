@@ -767,6 +767,106 @@ impl TerminalEngine for ReplayEngine {
             next_sequence: self.next_sequence,
         })
     }
+
+    fn screen_text(&self) -> Option<String> {
+        let mut raw = Vec::with_capacity(self.retained_bytes);
+        for chunk in &self.chunks {
+            raw.extend_from_slice(&chunk.bytes);
+        }
+        Some(strip_vt_to_plain_text(&raw))
+    }
+}
+
+fn apply_plain_char(
+    ch: char,
+    lines: &mut Vec<Vec<char>>,
+    current: &mut Vec<char>,
+    col: &mut usize,
+) {
+    match ch {
+        '\n' => {
+            lines.push(std::mem::take(current));
+            *col = 0;
+        }
+        '\r' => *col = 0,
+        '\x08' => *col = col.saturating_sub(1),
+        '\t' => {
+            let next_stop = (*col / 8 + 1) * 8;
+            while *col < next_stop {
+                if *col >= current.len() {
+                    current.push(' ');
+                }
+                *col += 1;
+            }
+        }
+        c if c.is_control() => {}
+        c => {
+            if *col < current.len() {
+                current[*col] = c;
+            } else {
+                current.resize(*col, ' ');
+                current.push(c);
+            }
+            *col += 1;
+        }
+    }
+}
+
+/// Convert raw VT/ANSI terminal output bytes into plain text lines by stripping
+/// CSI, OSC, DCS, and 2-byte ESC sequences while honoring `\n`, `\r`, `\t`, and
+/// backspace (`\x08`).
+fn strip_vt_to_plain_text(bytes: &[u8]) -> String {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum State {
+        Normal,
+        Esc,
+        Csi,
+        StringSeq,
+        StringSeqEsc,
+        SkipOne,
+    }
+
+    let text = String::from_utf8_lossy(bytes);
+    let mut state = State::Normal;
+    let mut lines: Vec<Vec<char>> = Vec::new();
+    let mut current: Vec<char> = Vec::new();
+    let mut col: usize = 0;
+
+    for ch in text.chars() {
+        state = match state {
+            State::Normal if ch == '\x1b' => State::Esc,
+            State::Normal => {
+                apply_plain_char(ch, &mut lines, &mut current, &mut col);
+                State::Normal
+            }
+            State::Esc => match ch {
+                '[' => State::Csi,
+                ']' | 'P' | '_' | '^' | 'X' => State::StringSeq,
+                '(' | ')' | '*' | '+' | '#' => State::SkipOne,
+                _ => State::Normal,
+            },
+            State::Csi if ('@'..='~').contains(&ch) => State::Normal,
+            State::Csi => State::Csi,
+            State::StringSeq if ch == '\x07' => State::Normal,
+            State::StringSeq if ch == '\x1b' => State::StringSeqEsc,
+            State::StringSeqEsc if ch == '\\' => State::Normal,
+            State::StringSeq | State::StringSeqEsc => State::StringSeq,
+            State::SkipOne => State::Normal,
+        };
+    }
+
+    if !current.is_empty() || !lines.is_empty() {
+        lines.push(current);
+    }
+
+    lines
+        .into_iter()
+        .map(|line| {
+            let s: String = line.into_iter().collect();
+            s.trim_end_matches(' ').to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Debug, Error)]
@@ -865,5 +965,19 @@ mod tests {
             Err(TerminalError::InvalidAttachment(message))
                 if message.contains("expected sequence 2, found 3")
         ));
+    }
+
+    #[test]
+    fn replay_engine_screen_text_strips_vt_sequences_and_handles_cr_and_bs() {
+        let mut engine = ReplayEngine::new(TerminalSize::default(), 4096);
+        engine
+            .apply_output(
+                1,
+                b"\x1b]0;shell title\x07\x1b[32mhello\x1b[0m world\r\nloading...\rdone  \r\nabc\x08Z\r\n",
+            )
+            .expect("apply output");
+
+        let text = engine.screen_text().expect("plain text");
+        assert_eq!(text, "hello world\ndone  g...\nabZ\n");
     }
 }

@@ -141,7 +141,7 @@ impl fmt::Debug for WebServerConfig {
 impl Default for WebServerConfig {
     fn default() -> Self {
         Self {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 7878)),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 4801)),
             auth_token: None,
         }
     }
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn web_server_config_debug_redacts_auth_token() {
         let cfg = WebServerConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 7878)),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 4801)),
             auth_token: Some("secret-bearer-token".to_owned()),
         };
         let rendered = format!("{cfg:?}");
@@ -913,7 +913,7 @@ mod tests {
         assert!(rendered.contains("[REDACTED]"));
 
         let open_cfg = WebServerConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 7878)),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 4801)),
             auth_token: None,
         };
         assert!(format!("{open_cfg:?}").contains("None"));

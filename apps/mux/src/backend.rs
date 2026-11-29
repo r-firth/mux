@@ -2023,11 +2023,76 @@ fn default_shell_cwd() -> Result<PathBuf> {
         .context("resolve home directory")
 }
 
+pub fn build_daemon_config(state_dir: PathBuf) -> mux_daemon::DaemonConfig {
+    let settings = match crate::settings::AppSettings::load(&state_dir) {
+        Ok(settings) => settings,
+        Err(error) => {
+            warn!(
+                state_dir = %state_dir.display(),
+                %error,
+                "could not read settings.json for embedded daemon; using defaults"
+            );
+            crate::settings::AppSettings::default()
+        }
+    };
+
+    let tailscale_ip = if settings.server.enabled
+        && settings.server.listen_tailscale
+        && settings
+            .server
+            .bind_addr
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        match mux_daemon::resolve_tailscale_bind_addr(settings.server.tcp_port) {
+            Ok(addr) => Some(addr.ip()),
+            Err(reason) => {
+                warn!(%reason, "Tailscale unavailable for embedded daemon");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let resolved = settings.server.resolve_listeners(tailscale_ip);
+    if let Some(warning) = resolved.warning {
+        warn!(%warning, "embedded daemon server listener fallback");
+    }
+
+    let auth_token = std::env::var("MUX_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty());
+
+    let mut config = mux_daemon::DaemonConfig::in_state_dir(state_dir);
+    config.tcp_listen = resolved.tcp_listen;
+    config.web_listen = resolved.web_listen;
+    config.auth_token = auth_token;
+    config
+}
+
 pub async fn run_daemon(state_dir: PathBuf) -> Result<()> {
-    mux_daemon::DaemonServer::new(mux_daemon::DaemonConfig::in_state_dir(state_dir))
-        .run()
-        .await
-        .map_err(Into::into)
+    let config = build_daemon_config(state_dir.clone());
+    let had_network_listeners = config.tcp_listen.is_some() || config.web_listen.is_some();
+    match mux_daemon::DaemonServer::new(config).run().await {
+        Ok(()) => Ok(()),
+        Err(error)
+            if had_network_listeners
+                && !matches!(error, mux_daemon::ServerError::AlreadyRunning(_)) =>
+        {
+            warn!(
+                %error,
+                "embedded daemon network listener failed to bind; falling back to local socket only"
+            );
+            mux_daemon::DaemonServer::new(mux_daemon::DaemonConfig::in_state_dir(state_dir))
+                .run()
+                .await
+                .map_err(Into::into)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(test)]
@@ -2113,5 +2178,40 @@ mod tests {
             ),
             WorkspaceCommand::NextTab,
         );
+    }
+
+    #[test]
+    fn build_daemon_config_reads_server_settings_safely() {
+        let dir = tempfile::tempdir().expect("temp state dir");
+        // Missing settings.json -> safe local-only defaults.
+        let default_cfg = build_daemon_config(dir.path().to_path_buf());
+        assert_eq!(default_cfg.tcp_listen, None);
+        assert_eq!(default_cfg.web_listen, None);
+
+        // Enabled with explicit loopback bind_addr -> configures both TCP & Web.
+        let mut settings = crate::settings::AppSettings::default();
+        settings.server.enabled = true;
+        settings.server.listen_tailscale = false;
+        settings.server.bind_addr = Some("127.0.0.1".to_owned());
+        settings.server.tcp_port = 4800;
+        settings.server.web_enabled = true;
+        settings.server.web_port = 4801;
+        settings.save(dir.path()).expect("save settings");
+
+        let enabled_cfg = build_daemon_config(dir.path().to_path_buf());
+        assert_eq!(
+            enabled_cfg.tcp_listen,
+            Some("127.0.0.1:4800".parse().expect("tcp"))
+        );
+        assert_eq!(
+            enabled_cfg.web_listen,
+            Some("127.0.0.1:4801".parse().expect("web"))
+        );
+
+        // Corrupt settings.json -> never fails daemon startup; falls back to local-only.
+        std::fs::write(dir.path().join("settings.json"), b"{not json").expect("corrupt settings");
+        let fallback_cfg = build_daemon_config(dir.path().to_path_buf());
+        assert_eq!(fallback_cfg.tcp_listen, None);
+        assert_eq!(fallback_cfg.web_listen, None);
     }
 }

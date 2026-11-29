@@ -26,7 +26,7 @@ struct Arguments {
     #[arg(long, conflicts_with = "listen")]
     listen_tailscale: bool,
 
-    /// Port used with `--listen-tailscale` (defaults to 7878).
+    /// Port used with `--listen-tailscale` (defaults to 4800).
     #[arg(long, default_value_t = mux_hosts::DEFAULT_MUX_PORT)]
     port: u16,
 

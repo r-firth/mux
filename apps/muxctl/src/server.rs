@@ -375,4 +375,39 @@ mod tests {
         let serialized = serde_json::to_string(&status).expect("serialize");
         assert!(!serialized.contains(&token.token));
     }
+
+    #[test]
+    fn reads_daemon_server_metadata_json_schema_exactly() {
+        let dir = tempdir().expect("tempdir");
+        let daemon_json = r#"{
+  "pid": 4242,
+  "host_id": "550e8400-e29b-41d4-a716-446655440000",
+  "hostname": "studio.local",
+  "tcp_listen": "100.64.0.5:4800",
+  "web_listen": "100.64.0.5:4801"
+}"#;
+        fs::write(dir.path().join(SERVER_INFO_FILE), daemon_json).expect("write server.json");
+        let parsed = read_network_info(dir.path()).expect("parse server.json");
+        assert_eq!(parsed.pid, Some(4242));
+        assert_eq!(
+            parsed.host_id.as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(parsed.hostname.as_deref(), Some("studio.local"));
+        assert_eq!(parsed.tcp_listen.as_deref(), Some("100.64.0.5:4800"));
+        assert_eq!(parsed.web_listen.as_deref(), Some("100.64.0.5:4801"));
+
+        let null_listeners = r#"{
+  "pid": 99,
+  "host_id": "h1",
+  "hostname": "mac",
+  "tcp_listen": null,
+  "web_listen": null
+}"#;
+        fs::write(dir.path().join(SERVER_INFO_FILE), null_listeners).expect("write null listeners");
+        let parsed_null = read_network_info(dir.path()).expect("parse null listeners");
+        assert_eq!(parsed_null.pid, Some(99));
+        assert_eq!(parsed_null.tcp_listen, None);
+        assert_eq!(parsed_null.web_listen, None);
+    }
 }

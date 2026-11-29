@@ -78,6 +78,19 @@ pub fn load_or_create_auth_token(
     Ok(token)
 }
 
+/// Generate a fresh 256-bit random hex bearer token and atomically overwrite
+/// `<state_dir>/server-token` with mode `0600`.
+pub fn rotate_auth_token(state_dir: &Path) -> io::Result<String> {
+    fs::create_dir_all(state_dir)?;
+    let token = generate_random_hex_token()?;
+    write_private_atomic(
+        state_dir,
+        SERVER_TOKEN_FILE,
+        format!("{token}\n").as_bytes(),
+    )?;
+    Ok(token)
+}
+
 /// Verify a candidate bearer token against the expected server token using
 /// constant-time comparison.
 #[must_use]
@@ -95,6 +108,20 @@ pub fn verify_token(expected: &str, candidate: Option<&str>) -> bool {
 pub fn write_server_metadata(state_dir: &Path, metadata: &ServerMetadata) -> io::Result<()> {
     let json = serde_json::to_string_pretty(metadata).map_err(io::Error::other)?;
     write_private_atomic(state_dir, SERVER_METADATA_FILE, json.as_bytes())
+}
+
+/// Read `<state_dir>/server.json` if present.
+pub fn read_server_metadata(state_dir: &Path) -> io::Result<Option<ServerMetadata>> {
+    let path = state_dir.join(SERVER_METADATA_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let meta = serde_json::from_slice(&bytes)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Best-effort local hostname for [`HostInfo`] and `server.json`.
@@ -284,14 +311,26 @@ mod tests {
             pid: 4242,
             host_id: "host-123".to_owned(),
             hostname: "workstation".to_owned(),
-            tcp_listen: Some("127.0.0.1:7878".parse().expect("addr")),
-            web_listen: Some("127.0.0.1:7879".parse().expect("addr")),
+            tcp_listen: Some("127.0.0.1:4800".parse().expect("addr")),
+            web_listen: Some("127.0.0.1:4801".parse().expect("addr")),
         };
         write_server_metadata(dir.path(), &meta).expect("write metadata");
         let raw = fs::read_to_string(dir.path().join(SERVER_METADATA_FILE)).expect("read");
         assert!(!raw.contains("token"));
         let decoded: ServerMetadata = serde_json::from_str(&raw).expect("parse");
         assert_eq!(decoded, meta);
+        assert_eq!(
+            read_server_metadata(dir.path()).expect("read helper"),
+            Some(meta)
+        );
+
+        let first = load_or_create_auth_token(dir.path(), None).expect("token");
+        let rotated = rotate_auth_token(dir.path()).expect("rotate token");
+        assert_ne!(first, rotated);
+        assert_eq!(
+            load_or_create_auth_token(dir.path(), None).expect("reloaded"),
+            rotated
+        );
 
         #[cfg(unix)]
         {

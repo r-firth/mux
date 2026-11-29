@@ -599,7 +599,7 @@ fn discover_hosts(state: &DaemonState, web_port: Option<u16>) -> HostsResponse {
         .filter(|name| !name.is_empty());
     let self_pwa_url = web_port.and_then(|port| {
         let host = self_dns_name.as_deref().or(self_tailnet_ip.as_deref())?;
-        Some(format!("http://{host}:{port}"))
+        Some(format_http_url(host, port))
     });
 
     let mut seen_ids = HashSet::new();
@@ -627,7 +627,7 @@ fn discover_hosts(state: &DaemonState, web_port: Option<u16>) -> HostsResponse {
         let tailnet_ip = peer.ipv4.clone().or_else(|| peer.ipv6.clone());
         let pwa_url = web_port.and_then(|port| {
             let host = dns_name.as_deref().or(tailnet_ip.as_deref())?;
-            Some(format!("http://{host}:{port}"))
+            Some(format_http_url(host, port))
         });
         hosts.push(HostPeerView {
             host_id: peer.id.clone(),
@@ -784,16 +784,21 @@ fn map_fleet_agent(state: &DaemonState, agent: &FleetAgent) -> FleetAgentView {
     }
 }
 
+fn format_http_url(host: &str, port: u16) -> String {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("http://[{trimmed}]:{port}")
+    } else {
+        format!("http://{trimmed}:{port}")
+    }
+}
+
 fn map_listening_port(port: ListeningPort) -> ListeningPortView {
     let host_for_url = match port.bind_addr.as_str() {
         "0.0.0.0" | "::" | "*" | "" => "127.0.0.1",
         other => other,
     };
-    let url = if host_for_url.contains(':') {
-        format!("http://[{host_for_url}]:{}", port.port)
-    } else {
-        format!("http://{host_for_url}:{}", port.port)
-    };
+    let url = format_http_url(host_for_url, port.port);
     ListeningPortView {
         port: port.port,
         bind_addr: port.bind_addr,

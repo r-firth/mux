@@ -409,6 +409,17 @@ async fn tcp_auth_host_info_and_vt_replay_work_end_to_end() {
     })
     .await
     .expect("live output after VtReplay attach");
+
+    // Standalone muxd (ReplayEngine) must also return stripped plain-text lines
+    // for `pane_text` (`muxctl capture`, `fleet read`, and Mobile PWA Fleet tail).
+    let captured = tcp_client
+        .pane_text(pane_id, 20)
+        .await
+        .expect("standalone pane_text");
+    assert!(
+        captured.contains("GOT:hello-vt"),
+        "expected standalone pane_text to contain live output, got: {captured:?}"
+    );
 }
 
 #[allow(clippy::too_many_lines)]
