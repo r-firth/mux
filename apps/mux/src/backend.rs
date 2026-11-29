@@ -540,7 +540,14 @@ async fn run(
                         }
                     }
                     Err(error) => {
-                        disconnect_reason = Some(error.to_string());
+                        if is_stale_pane_error(&error) {
+                            // Benign NotFound race from an unacknowledged WriteInput
+                            // or TunnelData after a pane or tunnel already closed.
+                        } else if is_disconnect_client_error(&error) {
+                            disconnect_reason = Some(error.to_string());
+                        } else {
+                            report_backend_error(events, error);
+                        }
                     }
                 }
             }
@@ -749,9 +756,15 @@ async fn handle_tunnel_io_event(
             }
         }
         TunnelIoEvent::Data { tunnel_id, bytes } => {
+            if !port_forwards.has_tunnel(tunnel_id) {
+                return Ok(());
+            }
             connection.client.send_tunnel_data(tunnel_id, bytes).await?;
         }
         TunnelIoEvent::Closed { tunnel_id } => {
+            if !port_forwards.has_tunnel(tunnel_id) {
+                return Ok(());
+            }
             port_forwards.close_local_tunnel(tunnel_id);
             let _ = connection.client.close_tunnel(tunnel_id).await;
         }
@@ -1829,7 +1842,8 @@ async fn hydrate_agent_references(prompt: &mut AgentPrompt) -> Result<()> {
 fn is_disconnect_client_error(error: &ClientError) -> bool {
     matches!(
         error,
-        ClientError::Io(_)
+        ClientError::ConnectionClosed
+            | ClientError::Io(_)
             | ClientError::Codec(_)
             | ClientError::Transport(_)
             | ClientError::ExpectedHello
@@ -2041,6 +2055,20 @@ mod tests {
         ));
         assert!(is_stale_pane_error(&stale));
         assert!(!is_stale_pane_error(&real));
+    }
+
+    #[test]
+    fn disconnect_classifier_treats_eof_as_disconnect_and_not_found_as_benign() {
+        assert!(is_disconnect_client_error(&ClientError::ConnectionClosed));
+        assert!(is_disconnect_client_error(&ClientError::Transport(
+            "broken pipe".to_owned()
+        )));
+        let stale = ClientError::Remote(mux_protocol::RemoteError::new(
+            ErrorCode::NotFound,
+            "unknown tunnel",
+        ));
+        assert!(!is_disconnect_client_error(&stale));
+        assert!(is_stale_pane_error(&stale));
     }
 
     #[test]

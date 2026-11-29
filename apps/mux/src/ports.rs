@@ -200,6 +200,11 @@ impl PortForwardManager {
         self.tunnels.insert(tunnel_id, to_local);
     }
 
+    #[must_use]
+    pub fn has_tunnel(&self, tunnel_id: u64) -> bool {
+        self.tunnels.contains_key(&tunnel_id)
+    }
+
     pub fn deliver_remote_data(&mut self, tunnel_id: u64, bytes: Vec<u8>) {
         if let Some(sender) = self.tunnels.get(&tunnel_id)
             && sender.send(bytes).is_err()
@@ -349,5 +354,16 @@ mod tests {
         assert_eq!(parse_port_input("  5173  "), Some(5173));
         assert_eq!(parse_port_input("0"), None);
         assert_eq!(parse_port_input("abc"), None);
+    }
+
+    #[test]
+    fn tunnel_registration_tracks_active_tunnels_until_closed() {
+        let mut manager = PortForwardManager::default();
+        assert!(!manager.has_tunnel(7));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        manager.register_tunnel(7, tx);
+        assert!(manager.has_tunnel(7));
+        manager.close_local_tunnel(7);
+        assert!(!manager.has_tunnel(7));
     }
 }
