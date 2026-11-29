@@ -137,11 +137,11 @@ impl MuxApp {
     /// in whatever tab it is; failing that, to an agent in another tab
     /// waiting for you to allow something or sign in.
     pub(super) fn go_to_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // An agent in a terminal pane waiting on you comes first, the one
-        // that has waited the shortest while, in whatever tab or session.
-        if let Some((pane_id, session_id)) = self.fleet_agent_calling() {
+        // An agent in a terminal pane waiting on you comes first across the
+        // entire Tailnet, in whatever host, tab, or session.
+        if let Some(target) = self.fleet_agent_calling() {
             self.close_fleet(false, window, cx);
-            self.go_to_fleet_agent(pane_id, session_id, cx);
+            self.go_to_tagged_fleet_agent(&target, cx);
             return;
         }
         let calls = &self.pane_calls;

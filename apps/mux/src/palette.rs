@@ -60,6 +60,10 @@ enum Destination {
     FleetAgent(PaneId, SessionId),
     /// A command run in a pane, by its prompt's row.
     Ran(PaneId, usize),
+    /// Forward a remote port to localhost and open it.
+    ForwardPort(u16),
+    /// Stop an active local-to-remote port forward.
+    StopForwardPort(u16),
     /// What was typed, found in the pane with the keys, when nothing else
     /// matches it.
     FindInPane,
@@ -105,6 +109,9 @@ enum Command {
     FleetWall,
     StartFleetAgent,
     FleetHooks,
+    ForwardPort,
+    ForwardedPorts,
+    StopAllPortForwards,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -303,6 +310,18 @@ impl MuxApp {
     }
 
     fn go_to(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
+        if destination == Destination::Command(Command::ForwardPort) {
+            // Inline port entry right inside the palette input — no modal dialog!
+            if let Some(palette) = self.palette.as_mut() {
+                palette.input.update(cx, |input, cx| {
+                    input.set_value("forward ".to_owned(), window, cx);
+                });
+                "forward ".clone_into(&mut palette.query);
+                palette.selected = None;
+            }
+            cx.notify();
+            return;
+        }
         let query = self
             .palette
             .as_ref()
@@ -328,9 +347,32 @@ impl MuxApp {
             Destination::Agent(index) => self.open_agent_from_palette(index, window, cx),
             Destination::FleetAgent(pane_id, session_id) => {
                 self.close_fleet(false, window, cx);
-                self.go_to_fleet_agent(pane_id, session_id, cx);
+                if let Some(tagged) = self.all_fleet_agents().into_iter().find(|item| {
+                    item.agent.pane_id == pane_id && item.agent.session_id == session_id
+                }) {
+                    self.go_to_tagged_fleet_agent(
+                        &fleet::FleetJumpTarget {
+                            origin: tagged.origin,
+                            session_id,
+                            pane_id,
+                        },
+                        cx,
+                    );
+                } else {
+                    self.go_to_fleet_agent(pane_id, session_id, cx);
+                }
             }
             Destination::Ran(pane_id, row) => self.go_to_command(pane_id, row, cx),
+            Destination::ForwardPort(port) => {
+                self.backend.send(CommandMessage::ForwardPort {
+                    remote_port: port,
+                    open_url: Some(format!("http://localhost:{port}")),
+                });
+            }
+            Destination::StopForwardPort(port) => {
+                self.backend
+                    .send(CommandMessage::StopForwardPort { remote_port: port });
+            }
             Destination::FindInPane => {
                 if let Some(query) = query {
                     self.find_text(query, window, cx);
@@ -447,6 +489,36 @@ impl MuxApp {
                 self.open_fleet_hooks(window, cx);
                 return;
             }
+            Command::ForwardPort => {
+                return;
+            }
+            Command::ForwardedPorts => {
+                if self.forwarded_ports.is_empty() {
+                    self.say_in_strip("no active port forwards", false, cx);
+                } else {
+                    let list = self
+                        .forwarded_ports
+                        .iter()
+                        .map(|fwd| {
+                            format!(
+                                "{}:{} -> localhost:{}",
+                                fwd.host_label, fwd.remote_port, fwd.local_port
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    self.say_in_strip(format!("forwarded: {list}"), false, cx);
+                }
+                return;
+            }
+            Command::StopAllPortForwards => {
+                if self.forwarded_ports.is_empty() {
+                    self.say_in_strip("no active port forwards", false, cx);
+                } else {
+                    self.backend.send(CommandMessage::StopAllPortForwards);
+                }
+                return;
+            }
         };
         self.perform_action(action, window, cx);
     }
@@ -517,6 +589,22 @@ impl MuxApp {
             true
         });
         rank(&mut rows);
+        if let Some(port) = parse_forward_port_query(query)
+            && !rows
+                .iter()
+                .any(|row| row.destination == Destination::ForwardPort(port))
+        {
+            let host = self.active_host.target.label();
+            let mut row = Row::new(
+                Destination::ForwardPort(port),
+                "port",
+                format!("forward {host}:{port} → localhost:{port}"),
+                1,
+            );
+            row.mark = Mark::Dot(Ink::Teal.color());
+            row.hint = Some(("enter to forward & open".to_owned(), MUTED_TEXT));
+            rows.insert(0, row);
+        }
         if rows.is_empty()
             && self
                 .terminal_input_pane_id()
@@ -544,6 +632,7 @@ impl MuxApp {
             }
         }
         self.push_fleet_rows(&mut rows);
+        self.push_port_rows(&mut rows);
         let current = self.session.as_ref().map(|session| session.id);
         for session in self
             .sessions
@@ -606,18 +695,24 @@ impl MuxApp {
         }
     }
 
-    /// A row for each coding agent running in a terminal pane, in whatever
-    /// tab or session: its name and what it was asked, with its state.
+    /// A row for each coding agent running across the Tailnet, in whatever
+    /// host, tab, or session: its name, optional host, and what it was asked.
     fn push_fleet_rows(&self, rows: &mut Vec<Row>) {
-        for agent in &self.fleet {
+        let active_origin = self.active_host.target.origin();
+        for tagged in self.all_fleet_agents() {
+            let agent = &tagged.agent;
             if !agent.state.is_live() {
                 continue;
             }
             let name = fleet::agent_name(agent.kind);
-            let label = agent
-                .task
-                .as_ref()
-                .map_or_else(|| name.clone(), |task| format!("{name} · {task}"));
+            let host_prefix = tagged
+                .origin
+                .label()
+                .map_or_else(String::new, |host| format!("[{host}] "));
+            let label = agent.task.as_ref().map_or_else(
+                || format!("{host_prefix}{name}"),
+                |task| format!("{host_prefix}{name} · {task}"),
+            );
             let mut row = Row::new(
                 Destination::FleetAgent(agent.pane_id, agent.session_id),
                 "agent",
@@ -625,16 +720,22 @@ impl MuxApp {
                 1,
             );
             let wants = agent.state.wants_user();
-            let ink = self
-                .session
-                .as_ref()
-                .and_then(|session| {
-                    session
-                        .tabs
-                        .iter()
-                        .find(|tab| tab.layout.contains(agent.pane_id))
-                })
-                .map_or(color(MUTED_TEXT), |tab| self.tab_ink(tab.id).color());
+            let ink = if tagged.origin == active_origin {
+                self.session
+                    .as_ref()
+                    .and_then(|session| {
+                        session
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.layout.contains(agent.pane_id))
+                    })
+                    .map_or(color(MUTED_TEXT), |tab| self.tab_ink(tab.id).color())
+            } else {
+                tagged
+                    .origin
+                    .ink()
+                    .map_or_else(|| Ink::Teal.color(), |idx| Ink::from_index(idx).color())
+            };
             row.mark = if wants {
                 Mark::Dot(color(SIGNAL))
             } else {
@@ -646,10 +747,66 @@ impl MuxApp {
                 if wants { SIGNAL } else { FAINT_TEXT },
             ));
             row.also = format!(
-                "{} {} fleet agent",
+                "{} {} {} fleet agent",
                 agent.kind.command(),
-                agent.project.name
+                agent.project.name,
+                tagged.origin.label().unwrap_or("local")
             );
+            rows.push(row);
+        }
+    }
+
+    /// Active port forwards and remote listening ports when attached to a
+    /// remote native `muxd` host.
+    fn push_port_rows(&self, rows: &mut Vec<Row>) {
+        if !self.active_host.is_remote_native() {
+            return;
+        }
+        for fwd in &self.forwarded_ports {
+            let mut row = Row::new(
+                Destination::StopForwardPort(fwd.remote_port),
+                "fwd",
+                format!(
+                    "stop {}:{} → localhost:{}",
+                    fwd.host_label, fwd.remote_port, fwd.local_port
+                ),
+                1,
+            );
+            row.mark = Mark::Dot(color(SAGE));
+            row.tone = MUTED_TEXT;
+            row.hint = Some(("enter to stop".to_owned(), FAINT_TEXT));
+            row.also = format!(
+                "port forward forwarded tunnel stop :{} {}",
+                fwd.remote_port, fwd.local_port
+            );
+            rows.push(row);
+        }
+        let host = self.active_host.target.label();
+        let mut seen = HashSet::new();
+        for port in &self.listening_ports {
+            if !seen.insert(port.port)
+                || self
+                    .forwarded_ports
+                    .iter()
+                    .any(|fwd| fwd.remote_port == port.port)
+            {
+                continue;
+            }
+            let proc = port
+                .process_name
+                .as_deref()
+                .map_or_else(String::new, |name| format!(" ({name})"));
+            let mut row = Row::new(
+                Destination::ForwardPort(port.port),
+                "port",
+                format!("forward {host}:{}{proc}", port.port),
+                1,
+            );
+            row.mark = Mark::Ring(Ink::Teal.color());
+            row.tone = MUTED_TEXT;
+            row.quiet = true;
+            row.hint = Some(("forward & open".to_owned(), FAINT_TEXT));
+            row.also = format!("port forward listen open :{} {}", port.port, host);
             rows.push(row);
         }
     }
@@ -877,7 +1034,7 @@ impl MuxApp {
     /// What mux can do, each with the keys that do it and other words it
     /// answers to. Some say what they will do to the pane or tab on screen.
     #[allow(clippy::too_many_lines)] // One entry per command.
-    fn palette_commands(&self) -> [(Command, &'static str, &'static str, &'static str); 38] {
+    fn palette_commands(&self) -> [(Command, &'static str, &'static str, &'static str); 41] {
         let zoomed = self.active_tab_zoomed();
         let agent_here = self
             .active_agent_pane()
@@ -1066,9 +1223,27 @@ impl MuxApp {
             ),
             (
                 Command::Sessions,
-                "⌘⇧s",
-                "show sessions",
-                "switch attach workspace",
+                "⌘⇧h",
+                "teleport: hosts & sessions",
+                "sessions hosts switch attach remote tailnet ssh workspace",
+            ),
+            (
+                Command::ForwardPort,
+                "",
+                "forward port…",
+                "port forward tunnel localhost remote open",
+            ),
+            (
+                Command::ForwardedPorts,
+                "",
+                "forwarded ports",
+                "port forwards tunnels active list",
+            ),
+            (
+                Command::StopAllPortForwards,
+                "",
+                "stop all port forwards",
+                "close stop port forwards tunnels",
             ),
             (
                 Command::NewSession,
@@ -1572,6 +1747,26 @@ fn highlight_ranges(label: &str, matched: &[usize]) -> Vec<Range<usize>> {
     ranges
 }
 
+/// Parse an inline port-forward query from the palette:
+/// `forward 3000`, `port 8080`, or `:5173`.
+fn parse_forward_port_query(query: &str) -> Option<u16> {
+    let trimmed = query.trim();
+    if let Some(rest) = trimmed.strip_prefix(':') {
+        return ports::parse_port_input(rest);
+    }
+    let parts = trimmed.split_whitespace().collect::<Vec<_>>();
+    match parts.as_slice() {
+        [verb, port]
+            if verb.eq_ignore_ascii_case("forward")
+                || verb.eq_ignore_ascii_case("fwd")
+                || verb.eq_ignore_ascii_case("port") =>
+        {
+            ports::parse_port_input(port)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,5 +1855,15 @@ mod tests {
     fn highlights_cover_whole_characters() {
         assert_eq!(highlight_ranges("a—bc", &[0, 1, 3]), vec![0..4, 5..6]);
         assert_eq!(highlight_ranges("abc", &[]), Vec::<Range<usize>>::new());
+    }
+
+    #[test]
+    fn forward_port_palette_query_accepts_verbs_and_colon_ports() {
+        assert_eq!(parse_forward_port_query("forward 3000"), Some(3000));
+        assert_eq!(parse_forward_port_query("fwd :8080"), Some(8080));
+        assert_eq!(parse_forward_port_query("port 5173"), Some(5173));
+        assert_eq!(parse_forward_port_query(":9000"), Some(9000));
+        assert_eq!(parse_forward_port_query("forward 0"), None);
+        assert_eq!(parse_forward_port_query("3000"), None);
     }
 }

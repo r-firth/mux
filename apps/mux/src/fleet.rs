@@ -188,7 +188,139 @@ pub(super) struct FleetLayout {
 /// asked, and its state with the colour that state is said in.
 pub(super) type FleetHead = (String, Option<String>, Option<(&'static str, Hsla)>);
 
+/// An agent in the Tailnet-wide fleet, tagged with which machine it runs on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct TaggedFleetAgent {
+    pub(super) origin: hosts::HostOrigin,
+    pub(super) agent: FleetAgent,
+}
+
+/// Destination resolved for jumping to a fleet agent (local or cross-host).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct FleetJumpTarget {
+    pub(super) origin: hosts::HostOrigin,
+    pub(super) session_id: SessionId,
+    pub(super) pane_id: PaneId,
+}
+
+/// One project's agents in the Tailnet-wide roster (scoped per host + root).
+#[derive(Debug, PartialEq)]
+struct TaggedGroup<'a> {
+    origin: &'a hosts::HostOrigin,
+    name: &'a str,
+    agents: Vec<&'a TaggedFleetAgent>,
+}
+
+/// Tailnet-wide roster: groups by `(origin, project.root)`, waiting agents first.
+fn tagged_roster(agents: &[TaggedFleetAgent]) -> Vec<TaggedGroup<'_>> {
+    let mut groups: Vec<((&hosts::HostOrigin, &std::path::Path), TaggedGroup<'_>)> = Vec::new();
+    for tagged in agents {
+        let key = (&tagged.origin, tagged.agent.project.root.as_path());
+        if let Some((_, group)) = groups.iter_mut().find(|(known, _)| *known == key) {
+            group.agents.push(tagged);
+        } else {
+            groups.push((
+                key,
+                TaggedGroup {
+                    origin: &tagged.origin,
+                    name: &tagged.agent.project.name,
+                    agents: vec![tagged],
+                },
+            ));
+        }
+    }
+    for (_, group) in &mut groups {
+        group.agents.sort_by_key(|item| {
+            (
+                item.agent.state.rank(),
+                item.agent.since_ms,
+                item.agent.pane_id,
+            )
+        });
+    }
+    groups.sort_by(|((a_origin, a_root), a), ((b_origin, b_root), b)| {
+        let pressing =
+            |group: &TaggedGroup<'_>| group.agents.first().map(|item| item.agent.state.rank());
+        pressing(a)
+            .cmp(&pressing(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a_origin.label().cmp(&b_origin.label()))
+            .then_with(|| a_root.cmp(b_root))
+    });
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
+fn tagged_roster_order(agents: &[TaggedFleetAgent]) -> Vec<PaneId> {
+    tagged_roster(agents)
+        .iter()
+        .flat_map(|group| group.agents.iter().map(|item| item.agent.pane_id))
+        .collect()
+}
+
+fn tagged_roster_list_index(agents: &[TaggedFleetAgent], pane_id: PaneId) -> Option<usize> {
+    let mut index = 0;
+    for group in tagged_roster(agents) {
+        index += 1;
+        for item in group.agents {
+            if item.agent.pane_id == pane_id {
+                return Some(index);
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+fn tagged_wall_order(agents: &[TaggedFleetAgent]) -> Vec<PaneId> {
+    let mut order: Vec<&TaggedFleetAgent> = agents.iter().collect();
+    order.sort_by_key(|item| {
+        (
+            item.agent.state.rank(),
+            item.agent.since_ms,
+            item.agent.pane_id,
+        )
+    });
+    order.into_iter().map(|item| item.agent.pane_id).collect()
+}
+
+fn tagged_summary(agents: &[TaggedFleetAgent]) -> String {
+    let raw = agents
+        .iter()
+        .map(|item| item.agent.clone())
+        .collect::<Vec<_>>();
+    summary(&raw)
+}
+
+fn tagged_summary_within(agents: &[TaggedFleetAgent], room: usize) -> String {
+    let raw = agents
+        .iter()
+        .map(|item| item.agent.clone())
+        .collect::<Vec<_>>();
+    summary_within(&raw, room)
+}
+
+/// Resolve the most pressing waiting agent across all Tailnet hosts for `⌘J`.
+pub(super) fn resolve_most_pressing_jump(
+    agents: &[TaggedFleetAgent],
+    here: Option<PaneId>,
+    active_origin: &hosts::HostOrigin,
+) -> Option<FleetJumpTarget> {
+    agents
+        .iter()
+        .filter(|item| {
+            item.agent.state.wants_user()
+                && !(&item.origin == active_origin && Some(item.agent.pane_id) == here)
+        })
+        .max_by_key(|item| item.agent.since_ms)
+        .map(|item| FleetJumpTarget {
+            origin: item.origin.clone(),
+            session_id: item.agent.session_id,
+            pane_id: item.agent.pane_id,
+        })
+}
+
 /// One project's agents in the roster.
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 struct Group<'a> {
     name: &'a str,
@@ -197,6 +329,7 @@ struct Group<'a> {
 
 /// The roster: agents under their projects, each project's most pressing
 /// first, and the projects by their most pressing agent, then by name.
+#[cfg(test)]
 fn roster(agents: &[FleetAgent]) -> Vec<Group<'_>> {
     let mut groups: Vec<(&std::path::Path, Group<'_>)> = Vec::new();
     for agent in agents {
@@ -229,6 +362,7 @@ fn roster(agents: &[FleetAgent]) -> Vec<Group<'_>> {
 }
 
 /// The roster's agents in the order it lists them.
+#[cfg(test)]
 fn roster_order(agents: &[FleetAgent]) -> Vec<PaneId> {
     roster(agents)
         .iter()
@@ -238,6 +372,7 @@ fn roster_order(agents: &[FleetAgent]) -> Vec<PaneId> {
 
 /// Which of the roster's list an agent's row is, counting the head each
 /// project has over its rows: what scrolling to the row goes by.
+#[cfg(test)]
 fn roster_list_index(agents: &[FleetAgent], pane_id: PaneId) -> Option<usize> {
     let mut index = 0;
     for group in roster(agents) {
@@ -255,6 +390,7 @@ fn roster_list_index(agents: &[FleetAgent], pane_id: PaneId) -> Option<usize> {
 /// The wall's agents in the order it tiles them: the ones that wait on the
 /// user first, then those with news, at work, idle and ended, each kind by
 /// how long it has been so.
+#[cfg(test)]
 fn wall_order(agents: &[FleetAgent]) -> Vec<PaneId> {
     let mut order: Vec<&FleetAgent> = agents.iter().collect();
     order.sort_by_key(|agent| (agent.state.rank(), agent.since_ms, agent.pane_id));
@@ -494,6 +630,90 @@ fn hook_statuses() -> Vec<(AgentKind, HookStatus)> {
 }
 
 impl MuxApp {
+    /// Unified Tailnet-wide fleet: active daemon's agents tagged with the
+    /// active host origin plus every watched peer's agents (deduplicated).
+    pub(super) fn all_fleet_agents(&self) -> Vec<TaggedFleetAgent> {
+        let active_origin = self.active_host.target.origin();
+        let mut all = self
+            .fleet
+            .iter()
+            .cloned()
+            .map(|agent| TaggedFleetAgent {
+                origin: active_origin.clone(),
+                agent,
+            })
+            .collect::<Vec<_>>();
+        for (origin, agents) in self.peer_fleets.values() {
+            if origin == &active_origin {
+                continue;
+            }
+            for agent in agents {
+                all.push(TaggedFleetAgent {
+                    origin: origin.clone(),
+                    agent: agent.clone(),
+                });
+            }
+        }
+        all
+    }
+
+    pub(super) fn set_peer_fleet(
+        &mut self,
+        host_id: String,
+        origin: hosts::HostOrigin,
+        agents: Vec<FleetAgent>,
+    ) {
+        self.peer_fleets.insert(host_id, (origin, agents));
+        self.fleet_changed();
+    }
+
+    pub(super) fn apply_peer_fleet_event(
+        &mut self,
+        host_id: String,
+        origin: hosts::HostOrigin,
+        event: FleetEvent,
+    ) {
+        let entry = self
+            .peer_fleets
+            .entry(host_id)
+            .or_insert_with(|| (origin, Vec::new()));
+        match event {
+            FleetEvent::Changed(agent) => {
+                if let Some(known) = entry
+                    .1
+                    .iter_mut()
+                    .find(|known| known.pane_id == agent.pane_id)
+                {
+                    *known = *agent;
+                } else {
+                    entry.1.push(*agent);
+                }
+            }
+            FleetEvent::Removed { pane_id } => {
+                entry.1.retain(|agent| agent.pane_id != pane_id);
+            }
+        }
+        self.fleet_changed();
+    }
+
+    pub(super) fn clear_peer_fleet(&mut self, host_id: &str) {
+        self.peer_fleets.remove(host_id);
+        self.fleet_changed();
+    }
+
+    fn fleet_selected_tagged(&self) -> Option<TaggedFleetAgent> {
+        let view = self.fleet_view.as_ref()?;
+        let all = self.all_fleet_agents();
+        let chosen = view
+            .selected
+            .and_then(|pane_id| all.iter().find(|item| item.agent.pane_id == pane_id))
+            .cloned();
+        chosen.or_else(|| {
+            let first = self.fleet_order().into_iter().next()?;
+            all.into_iter().find(|item| item.agent.pane_id == first)
+        })
+    }
+
     /// Take in the whole fleet, as the daemon has it now.
     pub(super) fn set_fleet(&mut self, agents: Vec<FleetAgent>) {
         self.fleet = agents;
@@ -537,18 +757,19 @@ impl MuxApp {
     }
 
     fn fleet_changed(&mut self) {
+        let all = self.all_fleet_agents();
         let Some(view) = self.fleet_view.as_mut() else {
             return;
         };
         if view
             .selected
-            .is_some_and(|pane_id| !self.fleet.iter().any(|agent| agent.pane_id == pane_id))
+            .is_some_and(|pane_id| !all.iter().any(|item| item.agent.pane_id == pane_id))
         {
             view.selected = None;
             view.selected_at = Instant::now();
         }
         // A wall with no agents has nothing to show.
-        if self.fleet.is_empty() {
+        if all.is_empty() {
             view.wall = false;
         }
     }
@@ -560,25 +781,19 @@ impl MuxApp {
             .find(|agent| agent.pane_id == pane_id && agent.state.is_live())
     }
 
-    /// The agent the fleet view's keys act on.
-    fn fleet_selected(&self) -> Option<&FleetAgent> {
-        let view = self.fleet_view.as_ref()?;
-        let chosen = view
-            .selected
-            .and_then(|pane_id| self.fleet.iter().find(|agent| agent.pane_id == pane_id));
-        chosen.or_else(|| {
-            let first = self.fleet_order().into_iter().next()?;
-            self.fleet.iter().find(|agent| agent.pane_id == first)
-        })
+    /// The agent the fleet view's keys act on (for local-pane helpers).
+    fn fleet_selected(&self) -> Option<FleetAgent> {
+        self.fleet_selected_tagged().map(|item| item.agent)
     }
 
     /// The agents in the order the view lists them: the wall's while it is
     /// one, else the roster's.
     fn fleet_order(&self) -> Vec<PaneId> {
+        let all = self.all_fleet_agents();
         if self.fleet_wall_open() {
-            wall_order(&self.fleet)
+            tagged_wall_order(&all)
         } else {
-            roster_order(&self.fleet)
+            tagged_roster_order(&all)
         }
     }
 
@@ -597,23 +812,30 @@ impl MuxApp {
     /// The chosen agent's pane, while the view shows it and this window has
     /// it: the one pane on screen then.
     pub(super) fn fleet_shown_pane(&self) -> Option<PaneId> {
-        self.fleet_selected()
-            .filter(|_| !self.fleet_wall_open())
-            .map(|agent| agent.pane_id)
+        let active_origin = self.active_host.target.origin();
+        self.fleet_selected_tagged()
+            .filter(|item| !self.fleet_wall_open() && item.origin == active_origin)
+            .map(|item| item.agent.pane_id)
             .filter(|pane_id| self.panes.contains_key(pane_id))
     }
 
-    /// The chosen agent's pane when it belongs to another session.
+    /// The chosen agent's pane when it belongs to another session on the
+    /// active daemon (so `PaneText` can preview it).
     fn fleet_remote_pane(&self) -> Option<PaneId> {
-        self.fleet_selected()
-            .filter(|_| !self.fleet_wall_open())
-            .map(|agent| agent.pane_id)
+        let active_origin = self.active_host.target.origin();
+        self.fleet_selected_tagged()
+            .filter(|item| !self.fleet_wall_open() && item.origin == active_origin)
+            .map(|item| item.agent.pane_id)
             .filter(|pane_id| !self.panes.contains_key(pane_id))
     }
 
     /// The tab the chosen agent's pane is in, when it is in this session.
     pub(super) fn fleet_chosen_tab(&self) -> Option<TabId> {
-        self.tab_of_pane(self.fleet_selected()?.pane_id)
+        let active_origin = self.active_host.target.origin();
+        let selected = self.fleet_selected_tagged()?;
+        (selected.origin == active_origin)
+            .then(|| self.tab_of_pane(selected.agent.pane_id))
+            .flatten()
     }
 
     /// Whether an agent in one of the tab's panes waits on the user.
@@ -671,11 +893,11 @@ impl MuxApp {
         self.tab_of_pane(self.fleet_selected()?.pane_id)
     }
 
-    /// How many agents are waiting on the user.
+    /// How many agents are waiting on the user across the entire Tailnet.
     fn fleet_waiting(&self) -> usize {
-        self.fleet
+        self.all_fleet_agents()
             .iter()
-            .filter(|agent| agent.state.wants_user())
+            .filter(|item| item.agent.state.wants_user())
             .count()
     }
 
@@ -703,15 +925,15 @@ impl MuxApp {
         let deferred = focus.clone();
         window.on_next_frame(move |window, cx| deferred.focus(window, cx));
         // It opens on the agent in the pane with the keys, else on the
-        // first that waits, else at the top.
+        // first that waits (on any host), else at the top.
+        let all = self.all_fleet_agents();
         let here = self
             .terminal_input_pane_id()
             .filter(|pane_id| self.fleet.iter().any(|agent| agent.pane_id == *pane_id));
-        let order = roster_order(&self.fleet);
+        let order = tagged_roster_order(&all);
         let waiting = order.iter().copied().find(|pane_id| {
-            self.fleet
-                .iter()
-                .any(|agent| agent.pane_id == *pane_id && agent.state.wants_user())
+            all.iter()
+                .any(|item| item.agent.pane_id == *pane_id && item.agent.state.wants_user())
         });
         let active = self.active_tab_id();
         self.fleet_view = Some(FleetView {
@@ -770,7 +992,8 @@ impl MuxApp {
     }
 
     fn select_fleet_agent(&mut self, pane_id: Option<PaneId>, cx: &mut Context<Self>) {
-        let row = pane_id.and_then(|pane_id| roster_list_index(&self.fleet, pane_id));
+        let all = self.all_fleet_agents();
+        let row = pane_id.and_then(|pane_id| tagged_roster_list_index(&all, pane_id));
         let was_in_view = self.panes_in_view();
         let Some(view) = self.fleet_view.as_mut() else {
             return;
@@ -799,7 +1022,8 @@ impl MuxApp {
     }
 
     fn move_fleet_choice(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let order = roster_order(&self.fleet);
+        let all = self.all_fleet_agents();
+        let order = tagged_roster_order(&all);
         if order.is_empty() {
             return;
         }
@@ -811,16 +1035,16 @@ impl MuxApp {
         self.select_fleet_agent(Some(order[next]), cx);
     }
 
-    /// Tab and Shift+Tab: the next agent that waits on the user.
+    /// Tab and Shift+Tab: the next agent that waits on the user (on any host).
     fn choose_next_waiting(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let all = self.all_fleet_agents();
         let order = self.fleet_order();
         let from = self.fleet_selected().map(|agent| agent.pane_id);
         let next = next_waiting(
             &order,
             |pane_id| {
-                self.fleet
-                    .iter()
-                    .any(|agent| agent.pane_id == pane_id && agent.state.wants_user())
+                all.iter()
+                    .any(|item| item.agent.pane_id == pane_id && item.agent.state.wants_user())
             },
             from,
             forward,
@@ -834,7 +1058,7 @@ impl MuxApp {
     /// `v`: turn the view into the wall, or back into the roster. The agent
     /// chosen in one is the one chosen in the other.
     pub(super) fn set_fleet_wall(&mut self, wall: bool, cx: &mut Context<Self>) {
-        if wall && self.fleet.is_empty() {
+        if wall && self.all_fleet_agents().is_empty() {
             self.say_in_strip("no agents to show yet", false, cx);
             return;
         }
@@ -870,7 +1094,8 @@ impl MuxApp {
 
     /// An arrow on the wall: the tile that way.
     fn move_wall_choice(&mut self, key: &str, cx: &mut Context<Self>) {
-        let order = wall_order(&self.fleet);
+        let all = self.all_fleet_agents();
+        let order = tagged_wall_order(&all);
         let Some(view) = self.fleet_view.as_ref() else {
             return;
         };
@@ -915,14 +1140,16 @@ impl MuxApp {
 
     /// Step from the roster into the chosen agent's pane: its tab becomes
     /// the one beneath the view and the pane takes the keys, so every key
-    /// reaches the agent as it would in its own tab.
+    /// reaches the agent as it would in its own tab. For an agent on another
+    /// host or session, teleports straight to it and dismisses the fleet!
     fn enter_fleet_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.fleet_selected().cloned() else {
+        let Some(tagged) = self.fleet_selected_tagged() else {
             return;
         };
-        let pane_id = agent.pane_id;
-        if !self.panes.contains_key(&pane_id) {
-            // A pane of another session: go to it there.
+        let active_origin = self.active_host.target.origin();
+        let pane_id = tagged.agent.pane_id;
+        if tagged.origin != active_origin || !self.panes.contains_key(&pane_id) {
+            // A pane on another host or another session: teleport/go to it directly.
             self.go_to_chosen_agent(window, cx);
             return;
         }
@@ -1014,18 +1241,65 @@ impl MuxApp {
         }
     }
 
-    /// `g`: go to the chosen agent's own tab and pane, in whatever session,
-    /// and put the view away.
+    /// `g` (or Return on a remote agent): go to the chosen agent's own host,
+    /// session, tab, and pane, and put the fleet view away.
     fn go_to_chosen_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(agent) = self.fleet_selected().cloned() else {
+        let Some(tagged) = self.fleet_selected_tagged() else {
             return;
         };
         self.close_fleet(false, window, cx);
-        self.go_to_fleet_agent(agent.pane_id, agent.session_id, cx);
+        self.go_to_tagged_fleet_agent(
+            &FleetJumpTarget {
+                origin: tagged.origin,
+                session_id: tagged.agent.session_id,
+                pane_id: tagged.agent.pane_id,
+            },
+            cx,
+        );
     }
 
-    /// Go to an agent's pane: its tab is shown and the pane takes the keys.
-    /// One in another session is gone to once that session is attached.
+    /// Jump to an agent anywhere on the Tailnet: if it lives on another host,
+    /// teleport the window straight there, attach its session, and focus its pane.
+    pub(super) fn go_to_tagged_fleet_agent(
+        &mut self,
+        target: &FleetJumpTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let active_origin = self.active_host.target.origin();
+        if target.origin != active_origin {
+            let host_target = match &target.origin {
+                hosts::HostOrigin::Local => Some(hosts::HostTarget::Local),
+                hosts::HostOrigin::Remote { host_id, .. } => self
+                    .host_catalog
+                    .hosts
+                    .iter()
+                    .find(|host| host.entry.id.eq_ignore_ascii_case(host_id))
+                    .map(|host| hosts::HostTarget::Remote(host.entry.clone())),
+            };
+            if let Some(host_target) = host_target {
+                self.teleport_to_host(
+                    host_target,
+                    Some(target.session_id),
+                    Some(target.pane_id),
+                    cx,
+                );
+            } else {
+                self.say_in_strip(
+                    format!(
+                        "couldn't find host {} to teleport to",
+                        target.origin.label().unwrap_or("remote")
+                    ),
+                    true,
+                    cx,
+                );
+            }
+            return;
+        }
+        self.go_to_fleet_agent(target.pane_id, target.session_id, cx);
+    }
+
+    /// Go to an agent's pane on the active host: its tab is shown and the pane
+    /// takes the keys. One in another session is gone to once that session is attached.
     pub(super) fn go_to_fleet_agent(
         &mut self,
         pane_id: PaneId,
@@ -1050,21 +1324,19 @@ impl MuxApp {
         cx.notify();
     }
 
-    /// The agent "go to the pane that called" goes to: the one that has
-    /// waited on the user the shortest while, other than where the keys are.
-    pub(super) fn fleet_agent_calling(&self) -> Option<(PaneId, SessionId)> {
+    /// The agent "go to the pane that called" (`⌘J`) goes to across the whole
+    /// Tailnet: the most pressing waiting agent on any host!
+    pub(super) fn fleet_agent_calling(&self) -> Option<FleetJumpTarget> {
         let here = self.terminal_input_pane_id().filter(|_| !self.fleet_open());
-        self.fleet
-            .iter()
-            .filter(|agent| agent.state.wants_user() && Some(agent.pane_id) != here)
-            .max_by_key(|agent| agent.since_ms)
-            .map(|agent| (agent.pane_id, agent.session_id))
+        let active_origin = self.active_host.target.origin();
+        let all = self.all_fleet_agents();
+        resolve_most_pressing_jump(&all, here, &active_origin)
     }
 
     /// `r`: type what picks an ended agent's session up again into its
     /// pane's shell, which has to be at its prompt.
     fn resume_chosen_agent(&mut self, cx: &mut Context<Self>) {
-        let Some(agent) = self.fleet_selected().cloned() else {
+        let Some(agent) = self.fleet_selected() else {
             return;
         };
         let name = agent_name(agent.kind);
@@ -1394,9 +1666,9 @@ impl MuxApp {
         self.fleet_view.is_some()
             && self.motion == MotionPreference::Full
             && self
-                .fleet
+                .all_fleet_agents()
                 .iter()
-                .any(|agent| agent.state == FleetState::Working)
+                .any(|item| item.agent.state == FleetState::Working)
     }
 
     /// Keep the roster's ages, and another session's pane, up to date while
@@ -1539,7 +1811,8 @@ impl MuxApp {
             height: (bounds.height - WALL_FOOT - gap).max(1.0),
             ..bounds
         };
-        let order = wall_order(&self.fleet);
+        let all = self.all_fleet_agents();
+        let order = tagged_wall_order(&all);
         let (columns, rows) = wall_grid(order.len(), room.width, room.height);
         let per_page = columns * rows;
         let pages = order.len().div_ceil(per_page).max(1);
@@ -1696,14 +1969,12 @@ impl MuxApp {
         else {
             return;
         };
+        let all = self.all_fleet_agents();
         for tile in &wall.tiles {
-            let Some(agent) = self
-                .fleet
-                .iter()
-                .find(|agent| agent.pane_id == tile.pane_id)
-            else {
+            let Some(item) = all.iter().find(|item| item.agent.pane_id == tile.pane_id) else {
                 continue;
             };
+            let agent = &item.agent;
             if agent.state.wants_user() {
                 calls.push(ground::Call {
                     caller: ground::Caller::Pane(tile.pane_id),
@@ -1788,14 +2059,15 @@ impl MuxApp {
 
     /// The fleet's chip at the head of the strip: the tab on screen while
     /// the view is open; otherwise quiet, there only while there are
-    /// agents, with a peach dot and a count when any waits on the user.
+    /// agents anywhere on the Tailnet, with a peach dot and a count when any waits.
     pub(super) fn render_fleet_chip(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let open = self.fleet_view.is_some();
-        if !open && self.fleet.is_empty() {
+        let all = self.all_fleet_agents();
+        if !open && all.is_empty() {
             return None;
         }
         let waiting = self.fleet_waiting();
-        let said = summary(&self.fleet);
+        let said = tagged_summary(&all);
         let tooltip: SharedString = if said.is_empty() {
             "fleet".into()
         } else {
@@ -1891,17 +2163,39 @@ impl MuxApp {
         }
     }
 
-    /// One agent in the roster, on two lines: its mark, name, what it was
-    /// asked, and its state and for how long; then what it is at, and the
-    /// branch it is on. One with neither a task nor a word is a single line.
+    /// Compact host badge shown on remote rows and grid tiles (e.g. `studio`).
+    fn fleet_host_badge(origin: &hosts::HostOrigin) -> Option<gpui::AnyElement> {
+        let label = origin.label()?;
+        let badge_color = origin
+            .ink()
+            .map_or_else(|| Ink::Teal.color(), |idx| Ink::from_index(idx).color());
+        Some(
+            div()
+                .flex_none()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(badge_color.opacity(0.14))
+                .text_size(px(10.5))
+                .text_color(badge_color)
+                .child(label.to_owned())
+                .into_any_element(),
+        )
+    }
+
+    /// One agent in the roster, on two lines: its mark, name, optional remote
+    /// host badge, what it was asked, and its state and for how long; then
+    /// what it is at, and the branch it is on. One with neither a task nor a
+    /// word is a single line.
     #[allow(clippy::too_many_lines)]
     fn fleet_row(
         &self,
-        agent: &FleetAgent,
+        tagged: &TaggedFleetAgent,
         chosen: bool,
         now: u64,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let agent = &tagged.agent;
         let pane_id = agent.pane_id;
         let ended = agent.state == FleetState::Ended;
         let headline = fleet_headline(agent);
@@ -1944,6 +2238,7 @@ impl MuxApp {
                     .text_color(color(if ended { MUTED_TEXT } else { TEXT }))
                     .child(agent_name(agent.kind)),
             )
+            .children(Self::fleet_host_badge(&tagged.origin))
             .child(
                 div()
                     .flex_1()
@@ -2027,9 +2322,13 @@ impl MuxApp {
     /// The roster's foot: the keys that work now, in brackets.
     fn fleet_hints(&self, short: bool) -> gpui::AnyElement {
         let view = self.fleet_view.as_ref();
-        let chosen = self.fleet_selected();
+        let chosen = self.fleet_selected_tagged();
+        let active_origin = self.active_host.target.origin();
+        let other_host = chosen
+            .as_ref()
+            .is_some_and(|item| item.origin != active_origin);
         let remote = self.fleet_remote_pane().is_some();
-        let hints: Vec<(&str, &str)> = match (view.and_then(|view| view.card), chosen) {
+        let hints: Vec<(&str, &str)> = match (view.and_then(|view| view.card), chosen.as_ref()) {
             (Some(Card::Start { .. }), _) => {
                 vec![("↑↓", "choose"), ("↵", "start it"), ("esc", "back")]
             }
@@ -2043,7 +2342,7 @@ impl MuxApp {
                 vec![("⌥←", "roster"), ("⌘⇧a", "close")]
             }
             (None, None) => vec![("n", "new"), ("h", "hooks"), ("esc", "close")],
-            (None, Some(agent)) if agent.state == FleetState::Ended => vec![
+            (None, Some(item)) if item.agent.state == FleetState::Ended => vec![
                 ("r", "resume"),
                 ("x", "forget"),
                 ("g", "its tab"),
@@ -2052,7 +2351,16 @@ impl MuxApp {
                 ("esc", "close"),
             ],
             (None, Some(_)) => vec![
-                ("↵", if remote { "go there" } else { "type to it" }),
+                (
+                    "↵",
+                    if other_host {
+                        "teleport"
+                    } else if remote {
+                        "go there"
+                    } else {
+                        "type to it"
+                    },
+                ),
                 ("g", "its tab"),
                 ("⇥", "next waiting"),
                 ("v", "grid"),
@@ -2216,13 +2524,14 @@ impl MuxApp {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let now = now_ms();
+        let all = self.all_fleet_agents();
         let chosen = self.fleet_selected().map(|agent| agent.pane_id);
-        let groups = roster(&self.fleet);
+        let groups = tagged_roster(&all);
         let focused = !view.in_pane;
         let ink = self.active_ink();
         // The head's room after its title, in characters of its small type.
         let room = ((frame.width - 30.0 - 16.0 - 12.0 - 52.0) / 7.3).floor();
-        let said = summary_within(&self.fleet, room.max(0.0) as usize);
+        let said = tagged_summary_within(&all, room.max(0.0) as usize);
 
         let mut list = v_flex()
             .id("fleet-roster-rows")
@@ -2269,6 +2578,7 @@ impl MuxApp {
                     .text_size(px(12.0))
                     .text_color(color(MUTED_TEXT))
                     .child(div().min_w_0().truncate().child(group.name.to_owned()))
+                    .children(Self::fleet_host_badge(group.origin))
                     .child(
                         div()
                             .flex_none()
@@ -2277,8 +2587,13 @@ impl MuxApp {
                     )
                     .child(div().flex_1().h(px(1.0)).bg(hairline(0.05))),
             );
-            for agent in &group.agents {
-                list = list.child(self.fleet_row(agent, chosen == Some(agent.pane_id), now, cx));
+            for tagged in &group.agents {
+                list = list.child(self.fleet_row(
+                    tagged,
+                    chosen == Some(tagged.agent.pane_id),
+                    now,
+                    cx,
+                ));
             }
         }
 
@@ -2500,23 +2815,35 @@ impl MuxApp {
             .into_any_element()
     }
 
-    /// The pane of an agent in another session: no terminal here, so the
-    /// last of what it shows as text, under a line that says where it is.
+    /// The pane of an agent in another session or on another host: no live
+    /// terminal here yet, so shows its location and lets Return teleport there.
+    #[allow(clippy::too_many_lines)]
     fn render_fleet_remote(
         &self,
         view: &FleetView,
-        agent: &FleetAgent,
+        tagged: &TaggedFleetAgent,
         frame: layout::Rect,
     ) -> gpui::AnyElement {
-        let session = self
-            .sessions
-            .iter()
-            .find(|session| session.id == agent.session_id)
-            .map_or_else(
-                || "another session".to_owned(),
-                |session| format!("session {}", session.name),
-            );
-        let text = view.remote_text.get(&agent.pane_id).map(String::as_str);
+        let agent = &tagged.agent;
+        let active_origin = self.active_host.target.origin();
+        let other_host = tagged.origin != active_origin;
+        let location = if other_host {
+            format!("on {}", tagged.origin.label().unwrap_or("This Mac"))
+        } else {
+            let session = self
+                .sessions
+                .iter()
+                .find(|session| session.id == agent.session_id)
+                .map_or_else(
+                    || "another session".to_owned(),
+                    |session| format!("session {}", session.name),
+                );
+            format!("in {session}")
+        };
+        let action_word = if other_host { "teleport" } else { "go there" };
+        let text = (!other_host)
+            .then(|| view.remote_text.get(&agent.pane_id).map(String::as_str))
+            .flatten();
         let metrics = self.metrics;
         let room = ((frame.height - 36.0 - 12.0) / metrics.cell_height)
             .floor()
@@ -2547,7 +2874,8 @@ impl MuxApp {
                             .text_color(color(TEXT))
                             .child(agent_name(agent.kind)),
                     )
-                    .child(format!("in {session}"))
+                    .children(Self::fleet_host_badge(&tagged.origin))
+                    .child(location)
                     .child(div().flex_1())
                     .child(
                         h_flex()
@@ -2555,7 +2883,7 @@ impl MuxApp {
                             .gap(px(6.0))
                             .text_color(color(FAINT_TEXT))
                             .child(kbd("↵", color(MUTED_TEXT)))
-                            .child("go there"),
+                            .child(action_word),
                     ),
             )
             .child(
@@ -2582,6 +2910,22 @@ impl MuxApp {
                                     line
                                 })
                         })),
+                        None if other_host => body.child(
+                            v_flex()
+                                .gap(px(6.0))
+                                .px(px(10.0))
+                                .pb(px(12.0))
+                                .text_size(px(12.5))
+                                .text_color(color(MUTED_TEXT))
+                                .children(
+                                    fleet_headline(agent)
+                                        .map(|line| div().text_color(color(TEXT)).child(line)),
+                                )
+                                .child(div().text_color(color(FAINT_TEXT)).child(format!(
+                                    "press Return to teleport to {} and attach its pane",
+                                    tagged.origin.label().unwrap_or("This Mac")
+                                ))),
+                        ),
                         None => body.child(
                             div()
                                 .text_color(color(FAINT_TEXT))
@@ -2593,25 +2937,29 @@ impl MuxApp {
     }
 
     /// One tile of the wall: a head of two lines, the agent's mark, name,
-    /// project and state, then what it was asked (or what it asks, while it
-    /// waits), over its pane drawn small. The chosen tile wears the ink a
-    /// focused pane does, and one that waits on the user a peach edge.
+    /// remote host badge, project and state, then what it was asked (or what
+    /// it asks, while it waits), over its pane drawn small. The chosen tile
+    /// wears the ink a focused pane does, and one that waits on the user a
+    /// peach edge.
     #[allow(clippy::too_many_lines)]
     fn render_wall_tile(
         &self,
         tile: &WallTile,
-        agent: &FleetAgent,
+        tagged: &TaggedFleetAgent,
         pane: Option<TilePane>,
         chosen: bool,
         now: u64,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let agent = &tagged.agent;
         let pane_id = tile.pane_id;
         let frame = tile.frame;
         let body = tile.body();
         let ink = self.active_ink();
         let wants = agent.state.wants_user();
         let ended = agent.state == FleetState::Ended;
+        let active_origin = self.active_host.target.origin();
+        let other_host = tagged.origin != active_origin;
         // What a waiting agent asks takes the place of what it was asked.
         let beside = if wants {
             fleet_headline(agent).or(agent.task.clone())
@@ -2620,7 +2968,7 @@ impl MuxApp {
         };
         // A pane of another session says so beside its project, where the
         // head has room for both.
-        let place = if self.panes.contains_key(&pane_id) || frame.width < 320.0 {
+        let place = if other_host || self.panes.contains_key(&pane_id) || frame.width < 320.0 {
             agent.project.name.clone()
         } else {
             let session = self
@@ -2653,6 +3001,7 @@ impl MuxApp {
                             .text_color(color(if chosen { TEXT } else { MUTED_TEXT }))
                             .child(agent_name(agent.kind)),
                     )
+                    .children(Self::fleet_host_badge(&tagged.origin))
                     .child(
                         div()
                             .flex_1()
@@ -2791,13 +3140,14 @@ impl MuxApp {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let now = now_ms();
+        let all = self.all_fleet_agents();
         let chosen = self.fleet_selected().map(|agent| agent.pane_id);
         // Said from the right, so the row reads choose … roster; in a
         // narrow window the ones at its left give way first, whole.
         let hints = [
             ("v", "roster"),
             ("g", "its tab"),
-            ("↵", "type to it"),
+            ("↵", "open / teleport"),
             ("⇥", "next waiting"),
             ("←↑↓→", "choose"),
         ];
@@ -2827,7 +3177,7 @@ impl MuxApp {
                     .text_color(color(TEXT))
                     .child("fleet"),
             )
-            .child(div().flex_none().child(summary_within(&self.fleet, room)))
+            .child(div().flex_none().child(tagged_summary_within(&all, room)))
             .when(wall.pages > 1, |foot| {
                 foot.child(
                     div()
@@ -2875,13 +3225,10 @@ impl MuxApp {
             .text_color(color(TEXT))
             .whitespace_nowrap()
             .children(wall.tiles.iter().filter_map(|tile| {
-                let agent = self
-                    .fleet
-                    .iter()
-                    .find(|agent| agent.pane_id == tile.pane_id)?;
+                let tagged = all.iter().find(|item| item.agent.pane_id == tile.pane_id)?;
                 Some(self.render_wall_tile(
                     tile,
-                    agent,
+                    tagged,
                     panes.remove(&tile.pane_id),
                     chosen == Some(tile.pane_id),
                     now,
@@ -2907,19 +3254,19 @@ impl MuxApp {
             return vec![self.render_fleet_wall(view, wall, tiles, cx)];
         }
         let mut parts = vec![self.render_fleet_roster(view, layout.roster, cx)];
-        let chosen = self.fleet_selected();
-        if let (Some(card), Some(agent)) = (layout.card, chosen) {
-            parts.push(Self::render_fleet_ended(agent, card));
+        let chosen = self.fleet_selected_tagged();
+        if let (Some(card), Some(tagged)) = (layout.card, chosen.as_ref()) {
+            parts.push(Self::render_fleet_ended(&tagged.agent, card));
         }
         if layout.pane.is_none()
-            && let Some(agent) = chosen
+            && let Some(tagged) = chosen.as_ref()
         {
             let frame = layout.card.map_or(layout.detail, |card| layout::Rect {
                 y: layout.detail.y + card.height + layout::PANE_GAP,
                 height: (layout.detail.height - card.height - layout::PANE_GAP).max(1.0),
                 ..layout.detail
             });
-            parts.push(self.render_fleet_remote(view, agent, frame));
+            parts.push(self.render_fleet_remote(view, tagged, frame));
         }
         parts
     }
@@ -3317,5 +3664,52 @@ mod tests {
             shell_quoted(std::path::Path::new("/src/it's")),
             "'/src/it'\\''s'"
         );
+    }
+
+    #[test]
+    fn tailnet_fleet_pins_waiting_remote_agents_first_and_resolves_cross_host_jump() {
+        let studio = hosts::HostOrigin::Remote {
+            host_id: "studio".to_owned(),
+            host_label: "studio".to_owned(),
+            ink: Some(2),
+        };
+        let local_working = TaggedFleetAgent {
+            origin: hosts::HostOrigin::Local,
+            agent: agent("mux", FleetState::Working, 50),
+        };
+        let remote_waiting = TaggedFleetAgent {
+            origin: studio.clone(),
+            agent: agent("mux", FleetState::Blocked, 90),
+        };
+        let local_waiting = TaggedFleetAgent {
+            origin: hosts::HostOrigin::Local,
+            agent: agent("gofer", FleetState::Blocked, 40),
+        };
+
+        let all = vec![
+            local_working.clone(),
+            remote_waiting.clone(),
+            local_waiting.clone(),
+        ];
+
+        // Roster keeps same-path projects on distinct hosts separated and pins waiting first.
+        let groups = tagged_roster(&all);
+        assert_eq!(groups.len(), 3);
+        let wall = tagged_wall_order(&all);
+        // Both blocked agents precede working (older waiting first in wall_order by since_ms).
+        assert_eq!(wall[0], local_waiting.agent.pane_id);
+        assert_eq!(wall[1], remote_waiting.agent.pane_id);
+        assert_eq!(wall[2], local_working.agent.pane_id);
+
+        // Cmd+J picks the most recent waiting agent across ALL hosts (remote_waiting has since_ms 90 > 40).
+        let target = resolve_most_pressing_jump(
+            &all,
+            Some(local_working.agent.pane_id),
+            &hosts::HostOrigin::Local,
+        )
+        .expect("jump target");
+        assert_eq!(target.origin, studio);
+        assert_eq!(target.pane_id, remote_waiting.agent.pane_id);
+        assert_eq!(target.session_id, remote_waiting.agent.session_id);
     }
 }

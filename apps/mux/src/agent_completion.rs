@@ -418,6 +418,26 @@ pub(crate) fn index_files(root: &Path) -> AgentFileIndex {
             .cmp(&right.components().count())
             .then_with(|| left.cmp(right))
     });
+    index_from_paths(files)
+}
+
+pub(crate) fn index_relative_paths(relative_paths: Vec<String>) -> AgentFileIndex {
+    let mut files = relative_paths
+        .into_iter()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .take(MAX_INDEXED_FILES)
+        .collect::<Vec<_>>();
+    files.sort_by(|left, right| {
+        left.components()
+            .count()
+            .cmp(&right.components().count())
+            .then_with(|| left.cmp(right))
+    });
+    index_from_paths(files)
+}
+
+fn index_from_paths(files: Vec<PathBuf>) -> AgentFileIndex {
     let entries = files
         .into_iter()
         .map(|path| {
