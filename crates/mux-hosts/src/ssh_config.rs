@@ -408,7 +408,7 @@ fn is_concrete_alias(pattern: &str) -> bool {
     !pattern.is_empty()
         && !pattern.starts_with('!')
         && !pattern.starts_with('-')
-        && !pattern.contains(['*', '?'])
+        && !pattern.contains(['*', '?', '@'])
 }
 
 fn validate_proxy_jump(value: &str) -> bool {
@@ -702,16 +702,23 @@ Host lab-gpu
     }
 
     #[test]
-    fn skips_dangerous_leading_dash_aliases() {
+    fn skips_dangerous_leading_dash_and_at_sign_aliases() {
         let config = r"
 Host -oProxyCommand=id
     HostName evil.example.com
 
+Host alice@ambiguous-box
+    HostName ambiguous.example.com
+
 Host safe-box
     HostName safe.example.com
+
+Host *
+    User defaultuser
 ";
         let hosts = parse_ssh_config_str(config);
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].alias, "safe-box");
+        assert!(hosts[0].to_host_entry().validate().is_ok());
     }
 }

@@ -40,7 +40,7 @@ pub enum HostSource {
 }
 
 /// Transport configuration describing how Mux reaches a remote host.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HostEndpoint {
     /// Reach the host over SSH (either `muxctl stdio` tunnel or interactive compat PTY).
@@ -170,6 +170,44 @@ impl HostEndpoint {
             Self::MuxTcp { addr, .. } => split_host_and_optional_port(addr)
                 .map_or_else(|_| strip_ipv6_brackets(addr), |(h, _)| h),
             Self::Tailscale { dns_name, .. } => strip_ipv6_brackets(dns_name.trim_end_matches('.')),
+        }
+    }
+}
+
+impl fmt::Debug for HostEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ssh {
+                destination,
+                port,
+                user,
+                identity_file,
+                extra_args,
+            } => f
+                .debug_struct("Ssh")
+                .field("destination", destination)
+                .field("port", port)
+                .field("user", user)
+                .field("identity_file", identity_file)
+                .field("extra_args", extra_args)
+                .finish(),
+            Self::MuxTcp { addr, auth_token } => f
+                .debug_struct("MuxTcp")
+                .field("addr", addr)
+                .field("auth_token", &auth_token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Tailscale {
+                dns_name,
+                ip,
+                port,
+                auth_token,
+            } => f
+                .debug_struct("Tailscale")
+                .field("dns_name", dns_name)
+                .field("ip", ip)
+                .field("port", port)
+                .field("auth_token", &auth_token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
         }
     }
 }
@@ -849,12 +887,15 @@ mod tests {
     }
 
     #[test]
-    fn uri_formatting_omits_auth_tokens() {
+    fn uri_and_debug_formatting_omit_auth_tokens() {
         let tcp = HostEndpoint::MuxTcp {
             addr: "100.64.0.9:7878".to_owned(),
             auth_token: Some("super-secret-token".to_owned()),
         };
         assert!(!tcp.to_uri().contains("super-secret-token"));
+        let tcp_debug = format!("{tcp:?}");
+        assert!(!tcp_debug.contains("super-secret-token"));
+        assert!(tcp_debug.contains("[REDACTED]"));
 
         let ts = HostEndpoint::Tailscale {
             dns_name: "workstation.tail.ts.net".to_owned(),
@@ -863,6 +904,27 @@ mod tests {
             auth_token: Some("another-secret".to_owned()),
         };
         assert!(!ts.to_uri().contains("another-secret"));
+        let ts_debug = format!("{ts:?}");
+        assert!(!ts_debug.contains("another-secret"));
+        assert!(ts_debug.contains("[REDACTED]"));
+
+        let entry = HostEntry {
+            id: "workstation".to_owned(),
+            label: "Workstation".to_owned(),
+            transport: ts,
+            ink: None,
+            source: HostSource::Saved,
+            prefer_compat_ssh: false,
+        };
+        let entry_debug = format!("{entry:?}");
+        assert!(!entry_debug.contains("another-secret"));
+        assert!(entry_debug.contains("[REDACTED]"));
+
+        let no_token = HostEndpoint::MuxTcp {
+            addr: "100.64.0.9:7878".to_owned(),
+            auth_token: None,
+        };
+        assert!(format!("{no_token:?}").contains("auth_token: None"));
     }
 
     #[test]
