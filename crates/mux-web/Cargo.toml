@@ -1,0 +1,28 @@
+[package]
+name = "mux-web"
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+description = "Android-first Tailnet Mobile PWA and versioned HTTP/WebSocket API for Mux"
+
+# Wave 1 standalone workspace marker; remove when adding crates/mux-web to root Cargo.toml in Wave 2.
+[workspace]
+
+[dependencies]
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.142"
+thiserror = "2.0.14"
+tokio = { version = "1.47.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.41"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cognitive_complexity = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
