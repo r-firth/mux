@@ -4466,9 +4466,11 @@ dependencies = [
  "mux-acp",
  "mux-client",
  "mux-fleet",
+ "mux-hosts",
  "mux-protocol",
  "mux-terminal",
  "mux-terminal-ghostty",
+ "mux-web",
  "mux-workspace",
  "nix",
  "parking_lot",
@@ -4481,6 +4483,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
