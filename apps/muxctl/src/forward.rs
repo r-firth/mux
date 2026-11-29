@@ -7,8 +7,8 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 
 use anyhow::{Context, Result, bail};
-use mux_client::Client;
-use mux_protocol::{ListeningPort, ServerEvent};
+use mux_client::{Client, ClientError};
+use mux_protocol::{ErrorCode, ListeningPort, ServerEvent};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -569,6 +569,10 @@ where
             }
             event = client.next_event() => match event {
                 Ok(event) => mux.handle_server_event(client, event).await,
+                Err(ClientError::Remote(ref remote)) if remote.code == ErrorCode::NotFound => {
+                    // Benign race: unacknowledged TunnelData arrived at the daemon
+                    // right after the remote peer closed the tunnel.
+                }
                 Err(error) => break Err(error.into()),
             },
         }
@@ -969,6 +973,107 @@ mod tests {
 
         echo_task.await.expect("local echo served");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = stop_tx.send(());
+        fwd_task.await.expect("join fwd");
+        daemon.await.expect("join daemon");
+    }
+
+    #[tokio::test]
+    async fn stale_tunnel_not_found_does_not_terminate_active_forwards() {
+        use mux_protocol::{RemoteError, UNACKNOWLEDGED_REQUEST_ID};
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let daemon = tokio::spawn(async move {
+            let _: ClientMessage = read_frame(&mut server_stream).await.expect("hello");
+            write_frame(
+                &mut server_stream,
+                &ServerMessage::Hello(ServerHello::new(1, HostInfo::default())),
+            )
+            .await
+            .expect("write hello");
+
+            // Emit an unacknowledged NotFound error simulating stale TunnelData
+            // arriving right after a remote tunnel closed, then serve a normal tunnel.
+            write_frame(
+                &mut server_stream,
+                &ServerMessage::Response {
+                    request_id: UNACKNOWLEDGED_REQUEST_ID,
+                    response: Err(RemoteError::new(ErrorCode::NotFound, "tunnel closed")),
+                },
+            )
+            .await
+            .expect("write stale not found");
+
+            while let Ok(msg) = read_frame::<ClientMessage, _>(&mut server_stream).await {
+                if let ClientMessage::Request {
+                    request_id,
+                    request,
+                } = msg
+                {
+                    match request {
+                        Request::OpenTunnel { .. } | Request::CloseTunnel { .. } => {
+                            write_frame(
+                                &mut server_stream,
+                                &ServerMessage::Response {
+                                    request_id,
+                                    response: Ok(Response::Ack),
+                                },
+                            )
+                            .await
+                            .expect("ack");
+                        }
+                        Request::TunnelData { tunnel_id, bytes } => {
+                            write_frame(
+                                &mut server_stream,
+                                &ServerMessage::Event(ServerEvent::TunnelData { tunnel_id, bytes }),
+                            )
+                            .await
+                            .expect("echo");
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    }
+                }
+            }
+        });
+
+        let mut client = Client::connect_stream_with_hello(client_stream, ClientHello::new("race"))
+            .await
+            .expect("connect");
+
+        let spec = parse_forward_spec("127.0.0.1:0:service.local:8080").expect("spec");
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+        let fwd_task = tokio::spawn(async move {
+            run_forward_with_shutdown(
+                &mut client,
+                &[spec],
+                &[],
+                false,
+                Some(ready_tx),
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await
+            .expect("forward must survive benign NotFound")
+        });
+
+        let summary = ready_rx.await.expect("ready");
+        let bound_port = summary.local[0].bound_port;
+
+        // Give the forward loop a moment to process the stale NotFound frame first.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let mut tcp = TcpStream::connect(("127.0.0.1", bound_port))
+            .await
+            .expect("listener still alive after stale NotFound");
+        tcp.write_all(b"still-alive").await.expect("write");
+        let mut reply = [0_u8; 11];
+        tcp.read_exact(&mut reply).await.expect("read");
+        assert_eq!(&reply, b"still-alive");
+        drop(tcp);
+
         let _ = stop_tx.send(());
         fwd_task.await.expect("join fwd");
         daemon.await.expect("join daemon");
