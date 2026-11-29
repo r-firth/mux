@@ -364,12 +364,21 @@ impl MuxApp {
     }
 
     /// Open a link, or have the daemon find a written path from where the
-    /// pane's shell is and show it.
+    /// pane's shell is and show it. On a remote native `muxd` host, clicking
+    /// a `localhost:PORT` / `127.0.0.1:PORT` / `0.0.0.0:PORT` URL automatically
+    /// opens a local port forward and launches the rewritten local URL.
     pub(super) fn follow_link(&mut self, pane_id: PaneId, link: &Link, cx: &mut Context<Self>) {
         if link.path {
             self.backend.send(CommandMessage::RevealPath {
                 pane_id,
                 written: link.url.clone(),
+            });
+        } else if self.active_host.is_remote_native()
+            && let Some(local_url) = ports::parse_remote_localhost_url(&link.url)
+        {
+            self.backend.send(CommandMessage::ForwardPort {
+                remote_port: local_url.port,
+                open_url: Some(link.url.clone()),
             });
         } else if let Some(scheme) = app_scheme(&link.url)
             && !self.app_link_asked(&link.url)
@@ -459,6 +468,10 @@ impl MuxApp {
         let (_, link) = self.link_hover.as_ref()?;
         let verb = if link.path || link.url.starts_with("file://") {
             "show"
+        } else if self.active_host.is_remote_native()
+            && ports::parse_remote_localhost_url(&link.url).is_some()
+        {
+            "forward & open"
         } else {
             "open"
         };

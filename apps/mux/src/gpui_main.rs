@@ -20,6 +20,7 @@ mod fleet;
 mod gpui_terminal;
 mod ground;
 mod history_compression;
+mod hosts;
 mod ime;
 mod layout;
 mod links;
@@ -31,6 +32,7 @@ mod pane_exit;
 mod pane_menu;
 mod pane_names;
 mod pane_parser;
+mod ports;
 mod progress;
 mod prompt_flash;
 mod quick_select;
@@ -204,6 +206,7 @@ gpui::actions!(
         OpenMuxPalette,
         OpenMuxSettings,
         OpenQuickSelect,
+        OpenTeleportSheet,
         PastePaletteRow,
         PreviousAgentChoice,
         PreviousMuxTab,
@@ -287,6 +290,54 @@ enum UserEvent {
         pane_id: PaneId,
         text: String,
     },
+    /// Discovered/probed host catalog update from the backend.
+    HostCatalogUpdated(mux_hosts::HostCatalog),
+    /// Active host/connection state changed (teleport, connect, RTT update).
+    HostChanged(hosts::ActiveHostState),
+    /// Active remote host dropped and is reconnecting with backoff.
+    RemoteReconnecting {
+        host_label: String,
+        attempt: u32,
+        reason: String,
+    },
+    /// Listening TCP ports reported by the active remote daemon.
+    ListeningPorts(Vec<mux_protocol::ListeningPort>),
+    /// Active local-to-remote port forwards owned by this window.
+    ForwardedPorts(Vec<ports::ForwardedPort>),
+    /// A port forward was opened (optionally with a rewritten URL to launch).
+    PortForwardOpened {
+        forward: ports::ForwardedPort,
+        rewritten_url: Option<String>,
+    },
+    /// Dropped files finished staging on a remote native `muxd` host.
+    StagedFilesReady {
+        pane_id: PaneId,
+        paths: Vec<PathBuf>,
+        notice: String,
+    },
+    /// OSC 52 clipboard sync event from a pane.
+    ClipboardSet {
+        pane_id: PaneId,
+        text: String,
+    },
+    /// Snapshot of coding agents from a background peer fleet watcher.
+    RemoteFleet {
+        host_id: String,
+        origin: hosts::HostOrigin,
+        agents: Vec<mux_fleet::FleetAgent>,
+    },
+    /// Incremental fleet event from a background peer fleet watcher.
+    RemoteFleetEvent {
+        host_id: String,
+        origin: hosts::HostOrigin,
+        event: mux_fleet::FleetEvent,
+    },
+    /// A peer fleet watcher disconnected.
+    RemoteFleetDisconnected {
+        host_id: String,
+    },
+    /// Quiet non-error status notice for the strip.
+    StripNotice(String),
 }
 
 struct PaneReplica {
@@ -527,13 +578,13 @@ fn restore_pane_replica(
     pane.terminal
         .validate_sequence_contract()
         .with_context(|| format!("invalid terminal attachment for pane {}", pane.pane_id))?;
-    let checkpoint = pane
-        .terminal
-        .checkpoint
-        .as_ref()
-        .ok_or_else(|| anyhow!("daemon returned a non-libghostty terminal attachment"))?;
-    let mut engine = GhosttyEngine::restore(checkpoint)
-        .with_context(|| format!("restore terminal pane {}", pane.pane_id))?;
+    let mut engine = if let Some(checkpoint) = pane.terminal.checkpoint.as_ref() {
+        GhosttyEngine::restore(checkpoint)
+            .with_context(|| format!("restore terminal pane {}", pane.pane_id))?
+    } else {
+        GhosttyEngine::new(TerminalSize::default())
+            .with_context(|| format!("initialize VT replay terminal pane {}", pane.pane_id))?
+    };
     engine
         .set_history_limit(pane_history_bytes())
         .with_context(|| format!("set the history of terminal pane {}", pane.pane_id))?;
@@ -782,6 +833,19 @@ struct MuxApp {
     /// The coding agents in terminal panes, in every session, as the daemon
     /// last said, and the view of them while it is open.
     fleet: Vec<mux_fleet::FleetAgent>,
+    /// Coding agents observed on other online Tailnet hosts (and Local when
+    /// this window is teleported to a remote host), keyed by host id.
+    peer_fleets: HashMap<String, (hosts::HostOrigin, Vec<mux_fleet::FleetAgent>)>,
+    /// Currently attached host (Local, Remote native `muxd`, or SSH compat).
+    active_host: hosts::ActiveHostState,
+    /// Discovered and probed Tailnet / SSH / saved host catalog.
+    host_catalog: mux_hosts::HostCatalog,
+    /// TCP ports currently listening on the active remote host.
+    listening_ports: Vec<mux_protocol::ListeningPort>,
+    /// Active local-to-remote TCP port forwards owned by this window.
+    forwarded_ports: Vec<ports::ForwardedPort>,
+    /// Working directory indexed for the active agent pane's `@` completion.
+    agent_file_cwd: Option<PathBuf>,
     fleet_view: Option<fleet::FleetView>,
     /// Finished agents the daemon has been told were looked at, until it
     /// says so itself.
@@ -951,6 +1015,7 @@ impl MuxApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         state_dir: Option<PathBuf>,
+        initial_host: Option<String>,
         settings: AppSettings,
         settings_error: Option<String>,
     ) -> Self {
@@ -967,7 +1032,7 @@ impl MuxApp {
         let agent_completion = Rc::new(AgentCompletionProvider::default());
         let (agent_input, agent_input_subscription) = create_agent_input(window, cx);
         let (events, receiver) = async_channel::unbounded();
-        let backend = backend::spawn(events.clone(), state_dir.clone());
+        let backend = backend::spawn(events.clone(), state_dir.clone(), initial_host);
         backend.send(CommandMessage::ListAgents);
         info!("GPUI workspace view initialized");
         Self::spawn_backend_event_loop(receiver, window, cx);
@@ -1027,6 +1092,12 @@ impl MuxApp {
             agent_placeholder: String::new(),
             agent_unseen: HashSet::new(),
             fleet: Vec::new(),
+            peer_fleets: HashMap::new(),
+            active_host: hosts::ActiveHostState::local(None),
+            host_catalog: mux_hosts::HostCatalog::default(),
+            listening_ports: Vec::new(),
+            forwarded_ports: Vec::new(),
+            agent_file_cwd: None,
             fleet_view: None,
             fleet_seen_sent: HashSet::new(),
             fleet_hooks: Vec::new(),
@@ -1561,8 +1632,12 @@ impl MuxApp {
                 }
                 self.agents.push(agent);
                 if let Some(prompt) = self.pending_agent_prompt.take() {
-                    self.backend
-                        .send(CommandMessage::PromptAgent { session_id, prompt });
+                    self.backend.send(CommandMessage::PromptAgent {
+                        session_id,
+                        pane_id: self.active_agent_pane(),
+                        cwd: self.agent_file_cwd.clone(),
+                        prompt,
+                    });
                 }
                 Ok(())
             }
@@ -1595,6 +1670,7 @@ impl MuxApp {
                 files,
             } => {
                 if self.active_agent_pane() == Some(pane_id) {
+                    self.agent_file_cwd = Some(cwd.clone());
                     self.agent_completion.set_file_index(cwd, files);
                     self.refresh_agent_completion_menu(cx);
                 }
@@ -1612,6 +1688,10 @@ impl MuxApp {
                 self.say_in_strip(said, true, cx);
                 Ok(())
             }
+            UserEvent::StripNotice(said) => {
+                self.say_in_strip(said, false, cx);
+                Ok(())
+            }
             UserEvent::PaneParsed { pane_id, error } => {
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
                     pane.parser_heard();
@@ -1625,6 +1705,92 @@ impl MuxApp {
             }
             UserEvent::FleetPaneText { pane_id, text } => {
                 self.set_fleet_pane_text(pane_id, text);
+                Ok(())
+            }
+            UserEvent::HostCatalogUpdated(catalog) => {
+                self.host_catalog = catalog;
+                Ok(())
+            }
+            UserEvent::HostChanged(state) => {
+                self.active_host = state;
+                Ok(())
+            }
+            UserEvent::RemoteReconnecting {
+                host_label,
+                attempt,
+                reason,
+            } => {
+                // Keep the last rendered terminal frames visible; only update
+                // the quiet warm reconnect status in the strip.
+                self.active_host.reconnecting = Some(hosts::ReconnectStatus {
+                    host_label,
+                    attempt,
+                    reason,
+                });
+                Ok(())
+            }
+            UserEvent::ListeningPorts(ports) => {
+                self.listening_ports = ports;
+                Ok(())
+            }
+            UserEvent::ForwardedPorts(forwards) => {
+                self.forwarded_ports = forwards;
+                Ok(())
+            }
+            UserEvent::PortForwardOpened {
+                forward,
+                rewritten_url,
+            } => {
+                let mut open_failed = false;
+                if let Some(url) = rewritten_url
+                    && let Err(error) = links::open_link(&url)
+                {
+                    self.say_in_strip(format!("couldn't open {url}: {error}"), true, cx);
+                    open_failed = true;
+                }
+                if !open_failed && forward.forward_id != 0 {
+                    self.say_in_strip(
+                        format!(
+                            "forwarded {}:{} -> localhost:{}",
+                            forward.host_label, forward.remote_port, forward.local_port
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+                Ok(())
+            }
+            UserEvent::StagedFilesReady {
+                pane_id,
+                paths,
+                notice,
+            } => {
+                self.paste_staged_paths(pane_id, &paths, cx);
+                self.say_in_strip(notice, false, cx);
+                Ok(())
+            }
+            UserEvent::ClipboardSet { pane_id, text } => {
+                self.apply_osc52_clipboard(pane_id, &text, cx);
+                Ok(())
+            }
+            UserEvent::RemoteFleet {
+                host_id,
+                origin,
+                agents,
+            } => {
+                self.set_peer_fleet(host_id, origin, agents);
+                Ok(())
+            }
+            UserEvent::RemoteFleetEvent {
+                host_id,
+                origin,
+                event,
+            } => {
+                self.apply_peer_fleet_event(host_id, origin, event);
+                Ok(())
+            }
+            UserEvent::RemoteFleetDisconnected { host_id } => {
+                self.clear_peer_fleet(&host_id);
                 Ok(())
             }
         };
@@ -1858,7 +2024,13 @@ impl MuxApp {
                 pane_id,
                 status,
             } => self.note_pane_exit(session_id, pane_id, status),
-            ServerEvent::ResyncRequired { .. } | ServerEvent::WorkspaceChanged { .. } => {}
+            ServerEvent::ResyncRequired { .. }
+            | ServerEvent::WorkspaceChanged { .. }
+            | ServerEvent::TunnelOpened { .. }
+            | ServerEvent::TunnelData { .. }
+            | ServerEvent::TunnelClosed { .. }
+            | ServerEvent::ListeningPortsChanged { .. }
+            | ServerEvent::ClipboardSet { .. } => {}
             ServerEvent::Agent(event) => {
                 if let Some(agent) = self
                     .agents
@@ -1898,11 +2070,6 @@ impl MuxApp {
                 }
             }
             ServerEvent::Fleet(event) => self.apply_fleet_event(event),
-            ServerEvent::TunnelOpened { .. }
-            | ServerEvent::TunnelData { .. }
-            | ServerEvent::TunnelClosed { .. }
-            | ServerEvent::ListeningPortsChanged { .. }
-            | ServerEvent::ClipboardSet { .. } => {}
         }
         Ok(())
     }
@@ -2338,6 +2505,15 @@ impl MuxApp {
             return;
         }
         if self.pane_menu_open() && self.pane_menu_key(&event.keystroke, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        if self.active_host.reconnecting.is_some()
+            && self.mode == InputMode::Normal
+            && !event.keystroke.modifiers.modified()
+            && event.keystroke.key == "r"
+        {
+            self.retry_remote_reconnect(cx);
             cx.stop_propagation();
             return;
         }
@@ -3112,8 +3288,12 @@ impl MuxApp {
         };
         let prompt = self.agent_prompt(draft);
         self.follow_active_agent_tail();
-        self.backend
-            .send(CommandMessage::PromptAgent { session_id, prompt });
+        self.backend.send(CommandMessage::PromptAgent {
+            session_id,
+            pane_id: self.active_agent_pane(),
+            cwd: self.agent_file_cwd.clone(),
+            prompt,
+        });
         self.agent_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
@@ -4446,6 +4626,7 @@ impl MuxApp {
     /// One tab in gofer's strip voice: an ink dot, then the name. The active
     /// tab is lifted onto a wash and set bold; the rest stay quiet until
     /// hovered. Jump numbers only appear while tab mode is listening for them.
+    #[allow(clippy::too_many_lines)]
     fn render_tab_chip(
         &self,
         position: usize,
@@ -4557,6 +4738,7 @@ impl MuxApp {
             chip = chip.child(div().flex_none().text_color(tone).child(wants));
         }
         chip = chip
+            .children(self.render_tab_listening_ports(tab, cx))
             .relative()
             .children(self.render_chip_progress(tab, active));
         if active {
@@ -4565,6 +4747,62 @@ impl MuxApp {
             chip.hover(|style| style.bg(wash(0.05)))
                 .active(|style| style.bg(wash(0.10)))
         }
+    }
+
+    fn render_tab_listening_ports(
+        &self,
+        tab: &mux_workspace::Tab,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        if !self.active_host.is_remote_native() {
+            return Vec::new();
+        }
+        let tab_id = tab.id;
+        let mut pane_ids = Vec::new();
+        tab.layout.pane_ids(&mut pane_ids);
+        let mut tab_ports = self
+            .listening_ports
+            .iter()
+            .filter(|port| {
+                port.pane_id
+                    .is_some_and(|pane_id| pane_ids.contains(&pane_id))
+            })
+            .map(|port| port.port)
+            .collect::<Vec<_>>();
+        tab_ports.sort_unstable();
+        tab_ports.dedup();
+        tab_ports
+            .into_iter()
+            .take(2)
+            .map(|port| {
+                let forwarded = self
+                    .forwarded_ports
+                    .iter()
+                    .any(|fwd| fwd.remote_port == port);
+                div()
+                    .id(SharedString::from(format!("tab-port-{tab_id}-{port}")))
+                    .flex_none()
+                    .px(px(4.0))
+                    .rounded(px(4.0))
+                    .bg(if forwarded {
+                        color(SAGE).opacity(0.18)
+                    } else {
+                        wash(0.06)
+                    })
+                    .text_size(px(11.0))
+                    .text_color(color(if forwarded { SAGE } else { MUTED_TEXT }))
+                    .hover(|style| style.bg(wash(0.14)).text_color(color(TEXT)))
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.backend.send(CommandMessage::ForwardPort {
+                            remote_port: port,
+                            open_url: Some(format!("http://localhost:{port}")),
+                        });
+                    }))
+                    .child(format!(":{port}"))
+                    .into_any_element()
+            })
+            .collect()
     }
 
     /// The tab's name in its chip, or the field naming it.
@@ -4733,6 +4971,7 @@ impl MuxApp {
             )
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Past what fits, the chips scroll rather than push the session's
         // name off the end of the strip.
@@ -4832,11 +5071,21 @@ impl MuxApp {
                         window.zoom_window();
                     }),
             )
-            .child(match (self.render_link_target(), &self.strip_message) {
-                (Some(target), _) => target,
-                (None, Some(message)) => Self::render_strip_message(message, cx).into_any_element(),
-                (None, None) => self.render_mode_hints(cx).into_any_element(),
-            })
+            .child(
+                match (
+                    self.render_link_target(),
+                    self.render_reconnecting_banner(cx),
+                    &self.strip_message,
+                ) {
+                    (Some(target), _, _) => target,
+                    (None, Some(banner), _) => banner,
+                    (None, None, Some(message)) => {
+                        Self::render_strip_message(message, cx).into_any_element()
+                    }
+                    (None, None, None) => self.render_mode_hints(cx).into_any_element(),
+                },
+            )
+            .children(self.render_strip_port_pills(cx))
             .child(self.render_mode_pill())
             .child(self.render_session_mark(cx))
     }
@@ -5000,26 +5249,176 @@ impl MuxApp {
         }
     }
 
-    /// The session name in gofer's dot-matrix face: "where" you are. It is
-    /// also the way to the other sessions, which drop down from it.
+    /// Quiet warm strip status shown while a remote connection is recovering
+    /// from sleep/wake or a network drop. Clicking or pressing `r` retries now.
+    fn render_reconnecting_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let status = self.active_host.reconnecting.as_ref()?;
+        let detail = SharedString::from(format!("attempt {} · {}", status.attempt, status.reason));
+        Some(
+            h_flex()
+                .id("strip-reconnecting")
+                .flex_none()
+                .h(px(24.0))
+                .px(px(8.0))
+                .gap(px(8.0))
+                .items_center()
+                .rounded(px(6.0))
+                .bg(color(SIGNAL).opacity(0.14))
+                .text_color(color(SIGNAL))
+                .cursor_pointer()
+                .hover(|style| style.bg(color(SIGNAL).opacity(0.22)))
+                .tooltip(move |_, cx| strip_tooltip(detail.clone(), None, cx))
+                .on_click(cx.listener(|this, _, _, cx| this.retry_remote_reconnect(cx)))
+                .child(div().size(px(6.0)).rounded_full().bg(color(SIGNAL)))
+                .child(format!("reconnecting to {}…", status.host_label))
+                .child(div().text_color(color(FAINT_TEXT)).child("·"))
+                .child(kbd("r", color(TEXT)))
+                .child(div().text_color(color(MUTED_TEXT)).child("retry"))
+                .into_any_element(),
+        )
+    }
+
+    /// Compact port-forwarding / listening-port pills in the strip when on a
+    /// remote native `muxd` host.
+    fn render_strip_port_pills(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        if !self.active_host.is_remote_native() {
+            return Vec::new();
+        }
+        let mut pills = Vec::new();
+        if self.forwarded_ports.is_empty() {
+            // Surface unattached listening ports (e.g. background daemons) cleanly.
+            let mut ports = self
+                .listening_ports
+                .iter()
+                .filter(|port| port.pane_id.is_none())
+                .map(|port| port.port)
+                .collect::<Vec<_>>();
+            ports.sort_unstable();
+            ports.dedup();
+            for port in ports.into_iter().take(2) {
+                pills.push(
+                    h_flex()
+                        .id(SharedString::from(format!("strip-port-{port}")))
+                        .flex_none()
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .items_center()
+                        .rounded(px(5.0))
+                        .bg(wash(0.06))
+                        .text_size(px(11.5))
+                        .text_color(color(MUTED_TEXT))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(wash(0.12)).text_color(color(TEXT)))
+                        .tooltip(move |_, cx| {
+                            strip_tooltip(format!("forward and open localhost:{port}"), None, cx)
+                        })
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.backend.send(CommandMessage::ForwardPort {
+                                remote_port: port,
+                                open_url: Some(format!("http://localhost:{port}")),
+                            });
+                        }))
+                        .child(format!(":{port}"))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            let summary = self
+                .forwarded_ports
+                .iter()
+                .map(|fwd| format!(":{}→:{}", fwd.remote_port, fwd.local_port))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let label = if self.forwarded_ports.len() == 1 {
+                format!("fwd :{}", self.forwarded_ports[0].remote_port)
+            } else {
+                format!("fwd {}", self.forwarded_ports.len())
+            };
+            pills.push(
+                h_flex()
+                    .id("strip-forwarded-ports")
+                    .flex_none()
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .gap(px(5.0))
+                    .items_center()
+                    .rounded(px(5.0))
+                    .bg(color(SAGE).opacity(0.14))
+                    .text_size(px(11.5))
+                    .text_color(color(SAGE))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(color(SAGE).opacity(0.22)))
+                    .tooltip(move |_, cx| {
+                        strip_tooltip(
+                            format!("active forwards: {summary} · click to stop all"),
+                            None,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.backend.send(CommandMessage::StopAllPortForwards);
+                    }))
+                    .child(div().size(px(5.0)).rounded_full().bg(color(SAGE)))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
+        pills
+    }
+
+    /// The session name (or `<host> · <session>` when remote) in gofer's
+    /// dot-matrix face: "where" you are. It is also the way to the Teleport
+    /// sheet (Hosts & Sessions), which drops down from it.
     fn render_session_mark(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let name = self
+        let session_name = self
             .session
             .as_ref()
             .map_or("mux", |session| session.name.as_str());
-        let mark = chrome::dot_matrix(name, 2.5, color(TEXT)).unwrap_or_else(|| {
-            div()
-                .text_color(color(MUTED_TEXT))
-                .child(name.to_owned())
-                .into_any_element()
-        });
+        let remote = self.active_host.target.is_remote();
+        let display_text = if remote {
+            format!("{} · {session_name}", self.active_host.target.label())
+        } else {
+            session_name.to_owned()
+        };
+        let ink_color = self
+            .active_host
+            .target
+            .ink()
+            .map(|idx| Ink::from_index(idx).color());
+        let led_color = if self.active_host.reconnecting.is_some() {
+            color(SIGNAL)
+        } else if self.active_host.is_compat_ssh() {
+            Ink::Gold.color()
+        } else if remote {
+            ink_color.unwrap_or_else(|| color(SAGE))
+        } else {
+            color(TEXT)
+        };
+        let mark_lit = if remote {
+            if self.active_host.reconnecting.is_some() {
+                color(SIGNAL)
+            } else {
+                ink_color.unwrap_or_else(|| color(TEXT))
+            }
+        } else {
+            color(TEXT)
+        };
+        let mark =
+            chrome::dot_matrix_limited(&display_text, 26, 2.5, mark_lit).unwrap_or_else(|| {
+                div()
+                    .text_color(mark_lit)
+                    .child(display_text.clone())
+                    .into_any_element()
+            });
         let open = self.session_sheet.is_some();
-        h_flex()
+        let mut chip = h_flex()
             .id("session-mark")
             .flex_none()
             .h(px(26.0))
             .ml(px(2.0))
             .px(px(6.0))
+            .gap(px(6.0))
+            .items_center()
             .rounded(px(6.0))
             .cursor_pointer()
             .when(open, |mark| mark.bg(wash(0.08)))
@@ -5028,9 +5427,77 @@ impl MuxApp {
             // The sheet's backdrop closes it on mouse down; let the click
             // that would reopen it fall through to nothing.
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_session_sheet(window, cx)))
-            .child(mark)
-            .into_any_element()
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_session_sheet(window, cx)));
+        if remote {
+            chip = chip.child(div().flex_none().size(px(6.0)).rounded_full().bg(led_color));
+        }
+        chip = chip.child(mark);
+        if self.active_host.is_compat_ssh() {
+            chip = chip.child(
+                div()
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(Ink::Gold.color().opacity(0.16))
+                    .text_size(px(10.5))
+                    .text_color(Ink::Gold.color())
+                    .child("ssh"),
+            );
+        } else if let Some(rtt_ms) = self.active_host.rtt_ms.filter(|_| remote) {
+            chip = chip.child(
+                div()
+                    .flex_none()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(wash(0.06))
+                    .text_size(px(10.5))
+                    .text_color(color(FAINT_TEXT))
+                    .child(format!("{rtt_ms}ms")),
+            );
+        }
+        chip.into_any_element()
+    }
+
+    fn retry_remote_reconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(status) = &self.active_host.reconnecting {
+            let label = status.host_label.clone();
+            self.backend.send(CommandMessage::RetryReconnect);
+            self.say_in_strip(format!("retrying {label}…"), false, cx);
+        }
+    }
+
+    fn teleport_to_host(
+        &mut self,
+        target: hosts::HostTarget,
+        session_id: Option<SessionId>,
+        focus_pane: Option<PaneId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane_id) = focus_pane {
+            self.fleet_goto = Some(pane_id);
+        }
+        let label = target.label().to_owned();
+        self.backend
+            .send(CommandMessage::Teleport { target, session_id });
+        self.say_in_strip(format!("teleporting to {label}…"), false, cx);
+    }
+
+    fn apply_osc52_clipboard(&mut self, pane_id: PaneId, text: &str, cx: &mut Context<Self>) {
+        const MAX_OSC52_CLIPBOARD_BYTES: usize = 1024 * 1024;
+        let capped = cap_utf8_bytes(text, MAX_OSC52_CLIPBOARD_BYTES).to_owned();
+        debug!(%pane_id, bytes = capped.len(), "applying OSC 52 clipboard sync");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(capped.clone()));
+        if let Some(clipboard) = &mut self.clipboard {
+            let _ = clipboard.set_text(capped);
+        }
+        let notice = if self.active_host.target.is_remote() {
+            format!("clipboard synced from {}", self.active_host.target.label())
+        } else {
+            "copied to clipboard".to_owned()
+        };
+        self.say_in_strip(notice, false, cx);
     }
 
     /// The warm, dithered ground in the active tab's ink. It shows in the
@@ -5173,13 +5640,20 @@ impl MuxApp {
     }
 
     fn window_title_for_tab(&self) -> String {
+        let place = |session: &Session| {
+            if self.active_host.target.is_remote() {
+                format!("{} · {}", self.active_host.target.label(), session.name)
+            } else {
+                session.name.clone()
+            }
+        };
         self.session.as_ref().map_or_else(
             || "Mux".to_owned(),
             |session| {
-                session.active_tab().map_or_else(
-                    || session.name.clone(),
-                    |tab| format!("{} — {}", self.tab_label(tab), session.name),
-                )
+                let where_at = place(session);
+                session.active_tab().map_or(where_at.clone(), |tab| {
+                    format!("{} — {where_at}", self.tab_label(tab))
+                })
             },
         )
     }
@@ -5770,8 +6244,31 @@ impl UserEvent {
             Self::PaneParsed { .. } => "pane-parsed",
             Self::Fleet(_) => "fleet",
             Self::FleetPaneText { .. } => "fleet-pane-text",
+            Self::HostCatalogUpdated(_) => "host-catalog",
+            Self::HostChanged(_) => "host-changed",
+            Self::RemoteReconnecting { .. } => "remote-reconnecting",
+            Self::ListeningPorts(_) => "listening-ports",
+            Self::ForwardedPorts(_) => "forwarded-ports",
+            Self::PortForwardOpened { .. } => "port-forward-opened",
+            Self::StagedFilesReady { .. } => "staged-files-ready",
+            Self::ClipboardSet { .. } => "clipboard-set",
+            Self::RemoteFleet { .. } => "remote-fleet",
+            Self::RemoteFleetEvent { .. } => "remote-fleet-event",
+            Self::RemoteFleetDisconnected { .. } => "remote-fleet-disconnected",
+            Self::StripNotice(_) => "strip-notice",
         }
     }
+}
+
+fn cap_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 impl Render for MuxApp {
@@ -5804,6 +6301,9 @@ impl Render for MuxApp {
             }))
             .on_action(cx.listener(|this, _: &OpenQuickSelect, window, cx| {
                 this.toggle_quick_select(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenTeleportSheet, window, cx| {
+                this.toggle_session_sheet(window, cx);
             }))
             .on_action(cx.listener(|this, _: &GoToMuxCall, window, cx| {
                 this.go_to_call(window, cx);
@@ -6819,6 +7319,7 @@ fn configure_application_menu(cx: &mut App) {
             name: "Window".into(),
             disabled: false,
             items: vec![
+                MenuItem::action("Teleport (Hosts & Sessions)", OpenTeleportSheet),
                 MenuItem::action("Show the Fleet", ToggleMuxFleet),
                 MenuItem::action("Go to the Pane That Called", GoToMuxCall),
                 MenuItem::separator(),
@@ -6879,6 +7380,7 @@ fn configure_application_actions(cx: &mut App) {
         KeyBinding::new("cmd-g", FindOlder, None),
         KeyBinding::new("cmd-shift-g", FindNewer, None),
         KeyBinding::new("cmd-shift-space", OpenQuickSelect, None),
+        KeyBinding::new("cmd-shift-h", OpenTeleportSheet, None),
         KeyBinding::new("cmd-shift-a", ToggleMuxFleet, None),
         KeyBinding::new("cmd-j", GoToMuxCall, None),
     ]);
@@ -7129,6 +7631,7 @@ fn initialize_graphical_application(cx: &mut App) {
 
 fn run_graphical_application(
     state_dir: Option<PathBuf>,
+    initial_host: Option<String>,
     settings: AppSettings,
     settings_error: Option<String>,
 ) {
@@ -7162,12 +7665,21 @@ fn run_graphical_application(
                 },
                 {
                     let state_dir = state_dir.clone();
+                    let initial_host = initial_host.clone();
                     move |window, cx| {
                         bezel_theme::appearance::observe_window(window, cx).detach();
                         #[cfg(all(target_os = "macos", debug_assertions))]
                         draw_unseen::keep_drawing(window, cx);
-                        let view = cx
-                            .new(|cx| MuxApp::new(window, cx, state_dir, settings, settings_error));
+                        let view = cx.new(|cx| {
+                            MuxApp::new(
+                                window,
+                                cx,
+                                state_dir,
+                                initial_host,
+                                settings,
+                                settings_error,
+                            )
+                        });
                         let ground = view.read(cx).ground_view.clone();
                         let host = cx.new(|_| MuxLayerHost { view, ground });
                         // The ground is the window's background, and on
@@ -7248,7 +7760,8 @@ fn main() -> Result<()> {
         },
     );
 
-    run_graphical_application(state_dir, settings, settings_error);
+    let initial_host = hosts::parse_cli_host_arg();
+    run_graphical_application(state_dir, initial_host, settings, settings_error);
     Ok(())
 }
 

@@ -121,6 +121,7 @@ fn glyph(character: char) -> Option<[u8; GLYPH_ROWS]> {
         '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+        '·' => [0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00],
         ':' => [0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00],
         ' ' => [0x00; GLYPH_ROWS],
         _ => return None,
@@ -131,7 +132,7 @@ fn glyph(character: char) -> Option<[u8; GLYPH_ROWS]> {
 /// face, so a clock reads `12:04` and not `12 : 04`.
 fn glyph_width(character: char) -> usize {
     match character {
-        ':' | '.' => 1,
+        ':' | '.' | '·' => 1,
         ' ' => 2,
         _ => GLYPH_COLUMNS,
     }
@@ -159,7 +160,18 @@ fn dot_columns(text: &str, max_characters: usize) -> Option<Vec<[bool; GLYPH_ROW
 /// Returns `None` for text it cannot draw.
 #[must_use]
 pub fn dot_matrix(text: &str, pitch: f32, lit: Hsla) -> Option<gpui::AnyElement> {
-    let columns = dot_columns(text, 16)?;
+    dot_matrix_limited(text, 16, pitch, lit)
+}
+
+/// Dot-matrix panel allowing up to `max_characters` (used for `<host> · <session>`).
+#[must_use]
+pub fn dot_matrix_limited(
+    text: &str,
+    max_characters: usize,
+    pitch: f32,
+    lit: Hsla,
+) -> Option<gpui::AnyElement> {
+    let columns = dot_columns(text, max_characters)?;
     let width = pitch * columns.len() as f32;
     let height = pitch * PANEL_ROWS as f32;
     let radius = pitch * 0.4;
