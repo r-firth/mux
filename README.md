@@ -12,6 +12,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="docs/keybindings.md">Keybindings</a> ·
+  <a href="docs/remote.md">Remote &amp; Tailnet</a> ·
   <a href="docs/architecture.md">Architecture</a> ·
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
@@ -43,9 +44,13 @@ IDE.
 - Persistent tabs, panes, shells, and agent sessions
 - Ghostty-owned terminal parsing, scrollback, input, selection, and mouse modes
 - Zellij-style keyboard control that stays out of Vim and shell input
+- Teleport to any Mac, Linux box, Tailnet peer, or SSH host from one sheet (`Cmd+Shift+H`), with SSH Compatibility Mode for machines without `muxd`
+- Tailnet-wide fleet of the coding agents running in your panes, the ones waiting on you first, with one-key cross-machine jump (`Cmd+J`)
+- Automatic port forwarding on `Cmd`-click of remote `localhost:PORT` URLs, clickable tab `:PORT` badges, remote Finder file drops, and OSC 52 clipboard sync
 - Codex, Claude Agent, Gemini CLI, and GitHub Copilot CLI through ACP
-- A fleet view of the coding agents running in your panes, the ones waiting on you first
-- Native, GPU-rendered macOS interface with minimal permanent chrome
+- Scriptable `muxctl` over Unix sockets, SSH, or TCP (`-H`, `--json`, `hosts`, `ports`, `forward`, `capture`, `split`, `run --wait`, `upload`)
+- Embedded Android-first Mobile PWA served by `muxd --web-listen` over Tailscale
+- Native, GPU-rendered macOS interface with minimal permanent chrome, paired with a standalone macOS and Linux `muxd` daemon
 
 ## Install
 
@@ -69,6 +74,13 @@ does not require an Apple Developer account. Distribution builds can set
 `MUX_CODESIGN_IDENTITY` to a Developer ID Application identity; those builds
 enable Hardened Runtime and add a trusted timestamp for notarization.
 
+On Linux (or headless macOS servers), build the standalone daemon and CLI
+without GPUI or Zig:
+
+```sh
+cargo build --release -p mux-daemon --bin muxd -p muxctl --bin muxctl
+```
+
 Mux discovers or starts its per-user daemon automatically. Closing the GUI
 does not stop its shells. The daemon also writes the workspace down, so when
 it starts again, after a restart of the Mac or an upgrade that replaces it,
@@ -86,8 +98,9 @@ pane in the directory it was last in, with a fresh shell.
 | `Option` + arrows | Move between panes and across tab edges |
 | `Ctrl+p`, `f` | Zoom the focused pane |
 | `Ctrl+p`, `x` | Close the focused pane |
-| `Cmd+Shift+A` | Show the fleet: every coding agent in a pane, and what it is doing |
-| `Cmd+J` | Go to the agent, or pane, that wants you |
+| `Cmd+Shift+H` | Teleport: switch sessions or jump to a Tailnet, SSH, or saved host |
+| `Cmd+Shift+A` | Show the fleet: every coding agent across this Mac and your Tailnet |
+| `Cmd+J` | Go to the agent, or pane, that wants you—teleporting hosts if needed |
 
 Everything else reaches the foreground program normally. See the
 [complete keybinding reference](docs/keybindings.md) for pane, resize, tab,
@@ -134,12 +147,14 @@ with `/new my-agent [cwd]`.
 
 An agent's own interface works in Mux as it does anywhere: run `claude`,
 `codex` or `copilot` from a shell in any pane. Mux follows each one where it
-runs. `Cmd+Shift+A` shows them all, grouped by project, with what each was
+runs, across this Mac and any online Tailnet peer running `muxd`.
+`Cmd+Shift+A` shows them all, grouped by host and project, with what each was
 asked and whether it is working, done or waiting on you, beside the chosen
-agent's live pane. Return steps into that pane to answer it, Tab goes to the
-next agent that waits, and `Cmd+J` goes straight to one from anywhere. `v`
-shows every agent's live pane at once in a grid, the waiting ones first and
-calling in peach.
+agent's live pane. Return steps into that pane to answer it (or teleports the
+window there if the agent runs on another machine), Tab goes to the next agent
+that waits, and `Cmd+J` goes straight to one from anywhere. `v` shows every
+agent's live pane at once in a grid, the waiting ones first and calling in
+peach.
 
 Press `h` in the fleet, or run `muxctl hooks install`, to put Mux's hooks
 into Claude Code, Codex and Copilot, so each reports its prompts, tools and
@@ -147,6 +162,32 @@ requests for permission. The hooks do nothing outside a Mux pane and come
 out again with `muxctl hooks uninstall`. An agent without hooks is still
 listed, with what its notifications say. `muxctl fleet` lists the agents,
 waits on them, prompts them and reads them from a script.
+
+## Remote workspaces, Tailnet & mobile
+
+Any Mac or Linux machine running `muxd` can serve persistent workspaces over
+SSH (`muxctl stdio`) or direct authenticated TCP on your Tailnet
+(`muxd --listen-tailscale`). Press `Cmd+Shift+H` (or `Cmd+Shift+S`, or click
+the dot-matrix session name in the strip) to open the Teleport sheet: sessions
+on the current host, Tailscale peers discovered automatically, `~/.ssh/config`
+hosts, and saved hosts sit in one list. Press Return to teleport the window in
+place, or `Cmd+Return` to open a host in a new window. Hosts without `muxd`
+(such as Windows OpenSSH boxes) open in SSH Compatibility Mode over a reused
+OpenSSH `ControlMaster` connection.
+
+Remote sessions keep the small local conveniences: `Cmd`-clicking a
+`localhost:PORT` URL forwards the port automatically and opens it in your
+browser, tabs show clickable `:PORT` badges for listening services, files
+dropped from Finder upload to the remote host and paste their staged paths,
+and OSC 52 copies straight to your Mac clipboard.
+
+Pass `--web-listen` to `muxd` to serve the embedded Android-first Mobile PWA
+and versioned HTTP/WebSocket API over your Tailnet, so you can approve waiting
+agents, send prompts, inspect ports, or open a touch terminal from your phone.
+Everything in the daemon is also scriptable remotely with `muxctl -H <host> --json`.
+
+See the [Remote, Tailnet & Mobile guide](docs/remote.md) for server setup,
+port forwarding, mobile PWA installation, and `muxctl` automation.
 
 ## Development
 

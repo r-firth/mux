@@ -16,6 +16,9 @@ the GUI and daemon do not hardcode key behavior into workspace mutations.
 | `Option+k` / `Option+Up` | Focus pane above |
 | `Ctrl+p`, `a` | Turn the focused pane into its native ACP agent surface |
 | `Ctrl+g` | Lock: every key goes to the program until `Ctrl+g` again |
+| `Cmd+Shift+H` / `Cmd+Shift+S` | Open the Teleport sheet (hosts & sessions) |
+| `Cmd+Shift+A` | Show or hide the Tailnet-wide agent fleet |
+| `Cmd+J` | Go to the agent or pane that called (teleporting hosts if needed) |
 
 `Alt` is the same modifier as `Option` on macOS. Shared bindings remain active
 inside the supported modes, matching Zellij.
@@ -243,10 +246,12 @@ the mouse, such as an editor, gets the click instead, unless Shift is held.
 `Cmd+V` pastes as the program in front asks for pastes.
 
 A program can copy to the clipboard itself with OSC 52, as Neovim, tmux
-and programs over ssh do; the strip says how many lines it copied. Reading
-the clipboard that way, as Neovim's OSC 52 paste does, is asked about
-first, as in Ghostty: the strip says a program asks for the clipboard, and
-`Cmd+V` while it says so gives it instead of pasting.
+and programs over ssh do; the strip says how many lines it copied. On a
+remote native `muxd` host, OSC 52 writes are scanned by the daemon (capped at
+1 MiB) and synced to your Mac clipboard with `clipboard synced from <host>` in
+the strip. Reading the clipboard that way, as Neovim's OSC 52 paste does, is
+asked about first, as in Ghostty: the strip says a program asks for the
+clipboard, and `Cmd+V` while it says so gives it instead of pasting.
 
 ## Selecting
 
@@ -286,7 +291,13 @@ each escaped for the shell and followed by a space, as Terminal does. The
 pane lights in the tab's ink while files are held over it. The paths go in
 as a paste, so nothing runs until Return.
 
-## Links
+When attached to a remote native `muxd` host, dropped files are uploaded in
+chunks to the remote host's `<state_dir>/drops/` directory (mode `0600`, up
+to 50 MiB per file), and their shell-escaped remote paths are pasted into the
+pane once the upload finishes. Files whose names contain control characters
+are skipped.
+
+## Links & automatic port forwarding
 
 Hold `Cmd` over a link in a pane's output, an OSC 8 hyperlink or a URL
 written out in the text (even one wrapped across rows), to underline it and
@@ -297,6 +308,30 @@ A path written in the output, such as a compiler's `src/main.rs:12:5` or
 `~/notes.md`, is a link too: `Cmd`-click shows it in Finder, found from the
 directory the pane's shell is in now (a folder opens). The strip says when
 there is nothing there.
+
+When attached to a remote native `muxd` host, hovering `Cmd` over an
+`http://` or `https://` URL pointing at `localhost:PORT`, `127.0.0.1:PORT`,
+`0.0.0.0:PORT`, or `[::1]:PORT` previews `forward & open` in the strip.
+`Cmd`-click binds a local TCP forward on `127.0.0.1:PORT` (or an ephemeral
+local port if `PORT` is already in use) and opens the rewritten
+`localhost:<local_port>` URL in your browser.
+
+Listening TCP ports owned by a remote tab's panes also appear as clickable
+`:PORT` badges on the tab chip (up to two per tab, turning sage once
+forwarded); clicking a badge forwards and opens that port. Background
+listening ports not tied to a tab appear as `:PORT` pills in the strip until
+any forward is active, when a single sage `fwd :PORT` (or `fwd N`) pill takes
+their place—click it to stop all active forwards.
+
+Port forwards can also be managed from `Cmd+P`:
+
+- `forward port…` prefills `forward ` inline; typing `forward 3000`,
+  `fwd :8080`, `port 5173`, or `:9000` and pressing Return forwards and opens
+  that port.
+- Detected remote listening ports appear as `forward <host>:<port>` rows, and
+  active forwards appear as `stop <host>:<remote> → localhost:<local>` rows.
+- `forwarded ports` summarizes active forwards in the strip, and
+  `stop all port forwards` closes them all.
 
 ## Panes that call
 
@@ -320,9 +355,10 @@ has no head on screen.
 
 `Cmd+J` ("go to the pane that called" in `Cmd+P`) goes first to a coding
 agent waiting on you in a terminal pane, the one that began waiting last, in
-whatever tab or session; failing that to the pane that called last and
-hasn't been looked at; or failing that to an agent surface in another tab
-waiting for you to allow something.
+whatever tab, session, or Tailnet host (teleporting this window automatically
+if the agent lives on another machine); failing that to the pane that called
+last and hasn't been looked at; or failing that to an agent surface in another
+tab waiting for you to allow something.
 
 A program that reports its progress with OSC 9;4, as Ghostty shows, gets a
 thin bar along the top of its pane: the tab's ink while it goes, peach when
@@ -333,23 +369,24 @@ not renewed for 15 seconds goes away, as in Ghostty.
 ## Fleet
 
 A coding agent run from a shell in a pane, `claude`, `codex`, `copilot` or
-another Mux knows by name, is followed where it runs. Its pane's head says
-its name, what it was asked and its state, `waiting on you` in peach, and
-while any are running a `fleet` chip sits at the head of the strip, with a
-peach dot and a count when some wait on you.
+another Mux knows by name, is followed where it runs—locally and across any
+online Tailnet peer running `muxd`. Its pane's head says its name, what it
+was asked and its state, `waiting on you` in peach, and while any are running
+a `fleet` chip sits at the head of the strip, with a peach dot and a count
+when some wait on you.
 
 `Cmd+Shift+A`, or a click on the chip, lays the fleet over the panes: a
-roster on the left, the agents under the projects they work in, each with
-what it is doing, for how long and on which branch, and on the right the
+roster on the left, the agents grouped under their host and project, each
+with what it is doing, for how long and on which branch, and on the right the
 chosen agent's own pane, live. The agents that wait on you come first.
 
 | Keys | Action |
 | --- | --- |
 | Up / Down, `j` / `k` | Choose an agent |
 | Tab / Shift+Tab | The next or previous agent waiting on you |
-| Return, `Option+Right` | Step into the agent's pane; every key is then the agent's |
+| Return, `Option+Right` | Step into the agent's pane (or teleport to its host if it runs on another machine) |
 | `Option+Left` | Step back from the pane to the roster |
-| `g` | Go to the agent's own tab, in whatever session, and close the fleet |
+| `g` | Go to the agent's own host, session, and tab, and close the fleet |
 | `v` | Show every agent's pane at once, in a grid |
 | `n` | Start an agent in a new tab, in the chosen agent's project |
 | `h` | Put Mux's hooks into the agents, or take them out with `u` |
@@ -359,9 +396,11 @@ chosen agent's own pane, live. The agents that wait on you come first.
 
 Click a row to choose it and double-click to go to its tab; a click in the
 pane steps into it. An agent in another session shows the end of its pane
-as text, and Return goes there. With no agents running the roster says so,
-and `n` starts one where you were. `Cmd+P` lists each agent by name, and
-has "show the fleet", "start an agent here" and "hook coding agents…".
+as text, and Return goes there; an agent on another Tailnet host teleports
+the window to that host, attaches its session, and focuses its pane. With no
+agents running the roster says so, and `n` starts one where you were. `Cmd+P`
+lists each agent by name, and has "show the fleet", "show the fleet as a
+grid", "start an agent here", and "hook coding agents…".
 
 `v` turns the fleet into a grid: every agent's pane at once, live, each
 in a tile under a head of two lines, its name, project and state, then
@@ -432,7 +471,12 @@ failed, how long each ran and, for another pane's, where (`exit 2 · 3m ·
 tab 3`): `cargo t` then Return goes to where `cargo test` was run, in
 whatever tab, and Shift+Return types it at the prompt instead, to run
 again or change first. Typing `failed` lists the commands that failed, newest
-first.
+first. When attached to a remote native `muxd` host, the palette also lists
+active port forwards (choose one to stop it), detected listening ports, and
+`forward port…`, `forwarded ports`, and `stop all port forwards`; typing
+`forward 3000`, `fwd :8080`, `port 5173`, or `:9000` offers a row to forward
+and open that port directly. `teleport: hosts & sessions` (`Cmd+Shift+H`)
+opens the Teleport sheet.
 When nothing matches, the one row left finds what you typed in the pane
 with the keys, as `Cmd+F` would.
 
@@ -443,19 +487,33 @@ with the keys, as `Cmd+F` would.
 | Shift+Return | Type a command run before at the prompt |
 | Escape or `Cmd+P` | Close the palette |
 
-## Sessions sheet
+## Teleport sheet (Hosts & Sessions)
 
-Click the session's name at the right of the strip, or press `Cmd+Shift+S`, to
-drop the sessions sheet from it.
+Click the dot-matrix name at the right of the strip (`<session>` locally,
+`<host> · <session>` when attached to a remote host), press `Cmd+Shift+H` or
+`Cmd+Shift+S`, or choose `teleport: hosts & sessions` in `Cmd+P` to drop the
+Teleport sheet from it.
+
+The sheet lists sessions on the active host, `This Mac` when you are attached
+to a remote host, and all discovered Tailscale peers, `~/.ssh/config` hosts,
+and saved hosts—each with a live status dot, `mux` or `ssh` pill, RTT in
+milliseconds, session count, and waiting-agent count in peach.
 
 | Keys | Action |
 | --- | --- |
-| `j` / `k` or Up / Down | Choose a session |
-| Return | Open the chosen session |
-| `n` | Start a session in the focused pane's directory |
+| `j` / `k` or Up / Down | Choose a session or host |
+| Return | Open the chosen session, or teleport this window to the chosen host |
+| `Cmd+Return` | Open the chosen remote host in a new Mux window (`Mux --host <target>`) |
+| `n` | Start a new session in the focused pane's directory |
 | `r` | Rename the chosen session in its row; Return saves, Escape cancels |
-| `x` | Ask to end the chosen session; `y` or Return ends it, `n` or Escape keeps it |
-| Escape or `Cmd+Shift+S` | Close the sheet |
+| `a` | Add a host inline (`alias uri`, e.g. `studio ssh://ryan@studio`, or a single URI); Return saves, Escape cancels |
+| `d` | Refresh Tailnet and `~/.ssh/config` host discovery and re-probe hosts |
+| `l` | Jump straight back to `This Mac` when attached to a remote host |
+| `x` | Ask inline to end the chosen session or remove a saved host; `y` or Return confirms, `n` or Escape keeps it |
+| Escape, `Cmd+Shift+H`, or `Cmd+Shift+S` | Close the sheet |
+
+See the [Remote, Tailnet & Mobile guide](remote.md) for host URI syntax,
+Tailscale discovery, and SSH Compatibility Mode.
 
 ## Settings sheet
 
@@ -484,7 +542,7 @@ used throughout.
 | Return | Send the draft or accept the selected completion |
 | Shift+Return | Insert a newline |
 | `/` | Complete Mux commands and live commands advertised by the ACP agent |
-| `@` | Complete a file from the focused pane's working directory |
+| `@` | Complete a file from the focused pane's working directory (works on remote native `muxd` hosts too) |
 | Up / Down | Move through an open completion menu |
 | Tab | Accept the selected completion |
 | Escape | Close completion first; otherwise cancel the active agent turn |

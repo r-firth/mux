@@ -1,44 +1,79 @@
 # Architecture
 
-The product is a thin native GUI attached to a durable local workspace daemon.
-The daemon is authoritative for processes, workspace topology, and terminal
-state. A GUI is a replaceable view and input source; closing it never implies
-closing a shell.
+The product is a thin native GUI attached to a durable workspace daemon—on
+this Mac or on a remote macOS or Linux host. The daemon is authoritative for
+processes, workspace topology, and terminal state. A GUI (or the mobile PWA)
+is a replaceable view and input source; closing it never implies closing a
+shell.
 
 ```text
-native GPUI GUI
-  GPUI window + input / libghostty canvas / gpui-component overlays
-         | local framed IPC
-         v
-workspace daemon
-  sessions -> tabs -> pane layout
-  pane -> PTY + child + canonical terminal engine
-  agent session -> external ACP process + durable UI snapshot
-  fleet -> the coding agent in each terminal pane, and what it is doing
+native GPUI GUI (macOS)          muxctl CLI                Mobile PWA / v1 clients
+  GPUI + libghostty canvas        -H <host> --json          embedded HTTP/1.1 + WS
+         |                              |                         |
+         |  mux-client (Protocol v13: Unix / SSH stdio / TCP+token)  |  HTTP + RFC 6455 WS
+         +------------------------------+                         |
+                                        v                         v
+                          workspace daemon (muxd — macOS / Linux)
+                            sessions -> tabs -> pane layout
+                            pane -> PTY + child + canonical terminal engine + VT replay
+                            agent session -> external ACP process + durable UI snapshot
+                            fleet -> coding agents in terminal panes (local + Tailnet)
+                            remote -> TCP tunnels, port scan, file staging, OSC 52, pane files
+                            mux-web -> optional embedded HTTP/WS gateway & offline PWA
 ```
 
 ## Boundaries
 
 - `mux-workspace` owns stable product concepts: sessions, tabs, split trees,
   focus, actions, modes, and keymaps. It has no windowing or process code.
-- `mux-protocol` owns the versioned GUI/daemon wire contract. Terminal payloads
-  are binary rather than JSON/base64. Every output event is sequenced. Its epoch
-  changes with incompatible serialized types so a long-lived older daemon is
-  rejected at the hello exchange instead of corrupting a new GUI's decoder.
+- `mux-protocol` owns the versioned GUI/daemon wire contract (currently
+  Protocol v13). Frames are length-prefixed `postcard` binary payloads (up to
+  16 MiB); terminal and tunnel payloads use `serde_bytes` rather than
+  JSON/base64, and every output event is sequenced. Its version bumps on
+  incompatible changes so an older daemon is rejected at the hello exchange
+  instead of corrupting a new client's decoder. Protocol v13 adds client and
+  server capability negotiation, `HostInfo`, optional bearer-token
+  authentication for network transports, `AttachMode` (`GhosttyCheckpoint` vs.
+  `VtReplay`), forward/reverse TCP port tunneling, listening-port discovery,
+  chunked file staging, remote pane directory/file reads, and OSC 52 clipboard
+  sync.
 - `mux-terminal` owns the terminal-engine contract. The product implementation
   wraps a pinned `libghostty-vt` ABI and produces opaque checkpoints plus replay
-  data. A small replay engine remains available for protocol tests.
-- `mux-daemon` owns PTYs and children. A pane reader feeds the canonical
-  terminal engine before publishing output, so a slow or absent GUI cannot
-  backpressure the shell.
-- `mux-client` is the transport SDK shared by the native GUI and diagnostic
-  tools. It does not own workspace state.
+  data. A pure-Rust `ReplayEngine` serves protocol tests, headless Linux
+  daemons built without `libghostty`, and `AttachMode::VtReplay` clients.
+- `mux-daemon` owns PTYs and children on macOS and Linux. A pane reader feeds
+  the canonical terminal engine (and, when compiled with `ghostty`, a shadow
+  `ReplayEngine` for `VtReplay` clients) before publishing output, so a slow
+  or absent client cannot backpressure the shell. It also hosts optional TCP
+  (`--listen` / `--listen-tailscale`, default port `4800`) and Web
+  (`--web-listen`, default port `4801`) listeners backed by constant-time
+  bearer token auth (`<state_dir>/server-token`, mode `0600`).
+- `mux-client` is the transport-agnostic async SDK shared by the native GUI
+  and `muxctl`. It connects over three transports via `TransportTarget`:
+  local Unix domain sockets (`Unix`), SSH stdin/stdout pipes (`SshStdio`,
+  running `ssh -T -e none ... -- <dest> muxctl stdio` with flag-injection
+  validation), and direct TCP with bearer token handshake (`Tcp`, with
+  `TCP_NODELAY`). It does not own workspace state.
+- `mux-hosts` owns multi-host discovery, persistence, and SSH compatibility:
+  atomic `hosts.json` registry (mode `0600`), URI parsing (`ssh://`, `mux://`,
+  `tailscale://`, and bare SSH aliases), Tailscale peer discovery via
+  `tailscale status --json` (bounded 3-second timeout), a read-only
+  `~/.ssh/config` parser with bounded `Include` resolution (max depth 8, max
+  64 files, cycle detection), unified priority-sorted `HostCatalog` merging
+  Saved, Tailscale, and SSH config hosts with live probe states, and safe
+  OpenSSH command builders for `muxctl stdio` tunnels and interactive SSH
+  Compatibility Mode PTYs (`ControlMaster=auto`, `ControlPersist=60`,
+  `ServerAliveInterval=15`).
+- `mux-web` is a zero-`unsafe`, zero-framework HTTP/1.1 and RFC 6455 WebSocket
+  server plus a 100% offline compile-time embedded Mobile PWA (`include_bytes!`
+  served from a strict path allowlist with no external CDN URLs). It exposes a
+  versioned `v1` JSON HTTP and WebSocket API backed by the `WebBackend` trait
+  (implemented live by `DaemonWebBackend` in `mux-daemon`).
 - `mux-acp` is the product-facing agent boundary. ACP transport types stay
   behind it so protocol or SDK upgrades do not leak into the UI model. It runs
   stable ACP v1 through the maintained Rust SDK, owns external agent processes,
   normalizes streaming messages/tools/plans/permissions, and exposes modes and
   configuration without agent-specific UI code.
-
 - `mux-fleet` owns the coding agents that run in terminal panes: which
   agent a process is, what its hooks and its output say it is doing, the
   project it works in, and putting Mux's hooks into an agent's settings and
@@ -52,11 +87,17 @@ The attachment records `next_sequence`; `mux-client` discards any already-queued
 event below that cursor as a duplicate. A sequence gap or a lagged live
 broadcast produces `ResyncRequired` instead of silently losing terminal output.
 
-With Ghostty, the attachment is an opaque terminal snapshot at sequence `N`
-plus any output after `N`. The GUI restores its local render replica from
-that snapshot and continues feeding ordered PTY bytes. The daemon remains the
-canonical emulator because it must process terminal effects and answer PTY
-queries even when no GUI exists.
+With Ghostty, an attachment with `AttachMode::GhosttyCheckpoint` is an opaque
+terminal snapshot at sequence `N` plus any output after `N`. The GUI restores
+its local render replica from that snapshot and continues feeding ordered PTY
+bytes. When a daemon does not advertise `ServerCapability::GhosttyCheckpoint`
+(such as a standalone Linux `muxd` built without `libghostty`), or when a
+browser/mobile client attaches via `mux-web`, the client requests
+`AttachMode::VtReplay`: the daemon sends raw VT byte replay chunks with
+`checkpoint: None`, which the GUI feeds into its local Ghostty emulator or
+the PWA feeds into its terminal canvas. The daemon remains the canonical
+emulator because it must process terminal effects and answer PTY queries even
+when no client is attached.
 
 This deliberately accepts a second terminal replica in each attached GUI. VT
 parsing is inexpensive relative to rendering, and the design avoids serializing
@@ -173,6 +214,59 @@ the same input path as typing in its tab. A pane of another session has no
 terminal in this window, so the view asks the daemon for the end of its
 text instead.
 
+## Remote workspaces, tunnels & web gateway
+
+Protocol v13 extends the single framed stream so remote workspaces behave like
+local ones without opening sideband ports or extra SSH channels:
+
+- **Host identity & auth**: Each daemon persists a `UUIDv4` in
+  `<state_dir>/host-id` and, when `--listen`, `--listen-tailscale`, or
+  `--web-listen` is enabled, loads or generates a 32-byte random hex token in
+  `<state_dir>/server-token` (all `0600` atomic writes). Non-secret listener
+  metadata is written to `<state_dir>/server.json` (mode `0600`, never storing
+  the token). Network connections validate `ClientHello::auth_token` in
+  constant time before sending `ServerHello` and reject unauthorized clients
+  with `ErrorCode::Unauthorized` (`request_id: 0`). Local Unix sockets never
+  require a bearer token.
+- **Teleport & SSH Compatibility Mode**: Each macOS window attaches to one
+  `HostTarget` at a time (`Local` or `Remote(HostEntry)`). Teleporting tears
+  down the active client stream, connects to the target (direct TCP for
+  `mux://`; direct TCP falling back to `ssh ... muxctl stdio` for
+  `tailscale://`; `ssh ... muxctl stdio` for `ssh://`), and reattaches. When a
+  host does not run `muxd` (or has `prefer_compat_ssh` set), the window opens
+  a local session whose panes spawn `ssh` with `ControlMaster=auto` and
+  `ControlPersist=60`, placing control sockets in a `0700` directory kept
+  within macOS's `sun_path` limit. After sleep/wake or a dropped link, the
+  backend reconnects automatically with `500ms -> 1s -> 2s -> 5s` backoff.
+- **Port discovery & TCP tunneling**: Off the main daemon lock, a 3-second
+  background poller inspects listening TCP sockets owned by pane descendant
+  processes (`lsof -nP -iTCP -sTCP:LISTEN -F pcn` on macOS; `/proc/net/tcp`,
+  `/proc/net/tcp6`, and `/proc/<pid>/fd` on Linux) and emits
+  `ServerEvent::ListeningPortsChanged`. Forward (`OpenTunnel`) and reverse
+  (`StartReverseForward` / `TunnelOpened`) TCP streams multiplex over the
+  existing Protocol v13 connection (`TunnelData` sent with
+  `UNACKNOWLEDGED_REQUEST_ID` for low latency; capped at 256 active tunnels
+  and 64 reverse forwards per connection, cleaned up on disconnect).
+- **File staging, remote `@` reads & OSC 52**: `Request::StageFile` streams
+  chunked uploads into `<state_dir>/drops/<upload_id>-<filename>` (`drops/`
+  mode `0700`, files `0600`, symlinks rejected, 50 MiB file limit, 16
+  concurrent uploads max, `.part` files cleaned up on disconnect).
+  `Request::ListDirectoryFiles` (up to 50,000 entries, depth 32) and
+  `Request::ReadPaneFile` (canonical root containment, symlink-escape guard,
+  1 MiB cap) power remote ACP `@` file completion. A streaming 1 MiB-capped
+  OSC 52 scanner on PTY output emits `ServerEvent::ClipboardSet` to sync the
+  remote clipboard back to the attached desktop client.
+- **Tailnet-wide fleet**: Lightweight background watchers connect to online
+  native `muxd` peers (and to the local daemon while the window is teleported
+  to a remote host), merging remote `FleetEvent` streams into the GUI's fleet
+  roster and `Cmd+J` jump resolver.
+- **Mobile PWA gateway (`mux-web`)**: When `--web-listen` is configured,
+  `muxd` hosts `mux-web` directly in-process over `DaemonWebBackend`, sharing
+  the same bearer token. HTTP routes under `/api/v1/*` (except unauthenticated
+  `/api/v1/health`) require `Authorization: Bearer` or `Cookie: mux_token=`;
+  `/api/v1/ws` upgrades to RFC 6455 WebSockets and supports `AttachMode::VtReplay`
+  terminal streaming, live fleet snapshots/events, and approve/prompt actions.
+
 ## Agent boundary
 
 Mux behaves as an ACP client analogous to Zed. Codex, Claude Agent, and Gemini
@@ -194,7 +288,8 @@ methods in the agent sheet, sends ACP `authenticate` with the selected method ID
 Tab terminal context is on by default. The GUI adds selected text or visible
 viewport text from the other panes as separate, size-bounded ACP content blocks
 marked as untrusted terminal data. `@` completion indexes the live working
-directory off the render thread; chosen files are read asynchronously under
+directory off the render thread (or via `ListDirectoryFiles` / `ReadPaneFile`
+on a remote native `muxd` host); chosen files are read asynchronously under
 per-file and total size limits and sent as distinct, explicitly untrusted ACP
 content blocks. The client advertises only capabilities it actually implements;
 agents cannot silently acquire a filesystem or terminal proxy.
