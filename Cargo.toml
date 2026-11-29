@@ -6,6 +6,7 @@ members = [
     "crates/mux-client",
     "crates/mux-daemon",
     "crates/mux-fleet",
+    "crates/mux-hosts",
     "crates/mux-protocol",
     "crates/mux-terminal",
     "crates/mux-terminal-ghostty",

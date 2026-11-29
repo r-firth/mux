@@ -11,6 +11,11 @@ use crate::registry::{HostEndpoint, reject_control_chars, validate_host_token};
 /// Subdirectory inside `state_dir` used for OpenSSH `ControlPath` sockets.
 pub const CONTROL_DIR_NAME: &str = "ssh-ctrl";
 
+/// Maximum byte length of the `ControlPath` directory so that
+/// `<dir>/<40-char %C>.<16-char OpenSSH temp suffix>` plus NUL fits within
+/// macOS's 104-byte `sockaddr_un.sun_path` limit (`103 - 1 - 40 - 17 = 45`).
+pub const MAX_CONTROL_DIR_BYTES: usize = 45;
+
 /// Default remote command invoked over an SSH stdio tunnel to speak the Mux protocol.
 pub const DEFAULT_REMOTE_STDIO_COMMAND: &str = "muxctl stdio";
 
@@ -192,33 +197,116 @@ pub fn validate_remote_command(command: &str) -> Result<(), HostError> {
 }
 
 /// Create `<state_dir>/ssh-ctrl` with mode `0700` on Unix and refuse symlinked paths.
+///
+/// When `<state_dir>/ssh-ctrl` would exceed [`MAX_CONTROL_DIR_BYTES`] (such as
+/// `~/Library/Application Support/io.mux.Mux/ssh-ctrl` on macOS, where `sun_path`
+/// is 104 bytes and OpenSSH expands `%C` to 40 bytes plus a 17-byte temp suffix),
+/// falls back to a short per-user `0700` directory (`$XDG_RUNTIME_DIR/mux-ssh`,
+/// `<temp_dir>/mux-ssh-<uid>`, or `/tmp/mux-ssh-<uid>`) verified to be owned by
+/// the current user and not a symlink.
 pub fn ensure_control_dir(state_dir: &Path) -> Result<PathBuf, HostError> {
     fs::create_dir_all(state_dir).map_err(|error| HostError::io(state_dir, error))?;
-    let control_dir = state_dir.join(CONTROL_DIR_NAME);
+    let primary = state_dir.join(CONTROL_DIR_NAME);
+    if control_dir_fits_sun_path(&primary) {
+        ensure_private_control_dir(&primary, None)?;
+        return Ok(primary);
+    }
 
-    match fs::symlink_metadata(&control_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(HostError::invalid(format!(
-                    "SSH control directory {} must be a real directory, not a symlink or file",
-                    control_dir.display()
-                )));
-            }
+    let (fallback, expected_uid) = short_control_dir_fallback(state_dir)?;
+    ensure_private_control_dir(&fallback, expected_uid)?;
+    Ok(fallback)
+}
+
+fn control_dir_fits_sun_path(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_CONTROL_DIR_BYTES
+}
+
+#[cfg(unix)]
+fn short_control_dir_fallback(state_dir: &Path) -> Result<(PathBuf, Option<u32>), HostError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let uid = fs::metadata(state_dir)
+        .map_err(|error| HostError::io(state_dir, error))?
+        .uid();
+
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        let candidate = PathBuf::from(runtime_dir).join("mux-ssh");
+        if control_dir_fits_sun_path(&candidate) {
+            return Ok((candidate, Some(uid)));
         }
+    }
+
+    let dir_name = format!("mux-ssh-{uid}");
+    let temp_candidate = std::env::temp_dir().join(&dir_name);
+    if control_dir_fits_sun_path(&temp_candidate) {
+        return Ok((temp_candidate, Some(uid)));
+    }
+
+    let short_tmp = PathBuf::from("/tmp").join(dir_name);
+    Ok((short_tmp, Some(uid)))
+}
+
+#[cfg(not(unix))]
+fn short_control_dir_fallback(_state_dir: &Path) -> Result<(PathBuf, Option<u32>), HostError> {
+    Ok((std::env::temp_dir().join(CONTROL_DIR_NAME), None))
+}
+
+fn ensure_private_control_dir(
+    control_dir: &Path,
+    expected_uid: Option<u32>,
+) -> Result<(), HostError> {
+    match fs::symlink_metadata(control_dir) {
+        Ok(meta) => verify_control_dir_meta(control_dir, &meta, expected_uid)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            create_private_dir(&control_dir)?;
+            match create_private_dir(control_dir) {
+                Ok(()) => {}
+                Err(HostError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            let meta = fs::symlink_metadata(control_dir)
+                .map_err(|error| HostError::io(control_dir, error))?;
+            verify_control_dir_meta(control_dir, &meta, expected_uid)?;
         }
-        Err(error) => return Err(HostError::io(&control_dir, error)),
+        Err(error) => return Err(HostError::io(control_dir, error)),
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&control_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|error| HostError::io(&control_dir, error))?;
+        fs::set_permissions(control_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|error| HostError::io(control_dir, error))?;
     }
 
-    Ok(control_dir)
+    Ok(())
+}
+
+fn verify_control_dir_meta(
+    control_dir: &Path,
+    meta: &fs::Metadata,
+    expected_uid: Option<u32>,
+) -> Result<(), HostError> {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(HostError::invalid(format!(
+            "SSH control directory {} must be a real directory, not a symlink or file",
+            control_dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    if let Some(uid) = expected_uid {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != uid {
+            return Err(HostError::invalid(format!(
+                "SSH control directory {} is not owned by the current user",
+                control_dir.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    Ok(())
 }
 
 fn create_private_dir(path: &Path) -> Result<(), HostError> {
@@ -475,6 +563,17 @@ fn append_connection_args(
 mod tests {
     use super::*;
 
+    fn short_tempdir() -> tempfile::TempDir {
+        #[cfg(unix)]
+        {
+            tempfile::tempdir_in("/tmp").expect("short temp dir in /tmp")
+        }
+        #[cfg(not(unix))]
+        {
+            tempfile::tempdir().expect("temp dir")
+        }
+    }
+
     #[test]
     fn builds_safe_muxctl_stdio_tunnel_command() {
         let spec = build_stdio_tunnel_command(
@@ -517,7 +616,7 @@ mod tests {
 
     #[test]
     fn builds_compat_pty_command_and_creates_0700_control_dir() {
-        let state_dir = tempfile::tempdir().expect("temp state dir");
+        let state_dir = short_tempdir();
         let spec = build_compat_pty_command(
             "win-box.tail9f3a1.ts.net",
             None,
@@ -654,7 +753,7 @@ mod tests {
     fn tightens_existing_control_dir_permissions_and_rejects_symlinks() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
-        let state_dir = tempfile::tempdir().expect("temp state dir");
+        let state_dir = short_tempdir();
         let ctrl = state_dir.path().join(CONTROL_DIR_NAME);
         fs::create_dir(&ctrl).expect("create loose dir");
         fs::set_permissions(&ctrl, fs::Permissions::from_mode(0o755)).expect("chmod 755");
@@ -663,10 +762,16 @@ mod tests {
         let mode = fs::metadata(&ctrl).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
 
-        let symlink_state = tempfile::tempdir().expect("temp symlink state");
-        let target = tempfile::tempdir().expect("target dir");
+        let symlink_state = short_tempdir();
+        let target = short_tempdir();
         symlink(target.path(), symlink_state.path().join(CONTROL_DIR_NAME)).expect("symlink");
         assert!(ensure_control_dir(symlink_state.path()).is_err());
+
+        // Also verify ensure_private_control_dir rejects symlinks on fallback paths.
+        let fallback_parent = short_tempdir();
+        let fallback_symlink = fallback_parent.path().join("mux-ssh-link");
+        symlink(target.path(), &fallback_symlink).expect("fallback symlink");
+        assert!(ensure_private_control_dir(&fallback_symlink, None).is_err());
     }
 
     #[test]
@@ -718,8 +823,8 @@ mod tests {
 
     #[test]
     fn escapes_percent_signs_in_state_dir_for_control_path() {
-        let base = tempfile::tempdir().expect("temp dir");
-        let tricky_state = base.path().join("mux 100% state");
+        let base = short_tempdir();
+        let tricky_state = base.path().join("m 100% s");
         let spec = build_compat_pty_command(
             "devbox",
             None,
@@ -736,7 +841,53 @@ mod tests {
             .iter()
             .find(|arg| arg.starts_with("ControlPath="))
             .expect("ControlPath arg");
-        assert!(ctrl_arg.contains("100%% state"));
+        assert!(ctrl_arg.contains("m 100%% s"));
         assert!(ctrl_arg.ends_with("/%C") || ctrl_arg.ends_with("\\%C"));
+    }
+
+    #[test]
+    fn falls_back_to_short_control_dir_when_state_dir_exceeds_sun_path_limit() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let long_state = base
+            .path()
+            .join("Library")
+            .join("Application Support")
+            .join("io.mux.Mux");
+        assert!(
+            long_state.join(CONTROL_DIR_NAME).as_os_str().len() > MAX_CONTROL_DIR_BYTES,
+            "test fixture must exceed MAX_CONTROL_DIR_BYTES"
+        );
+
+        let spec = build_compat_pty_command(
+            "mac-host",
+            None,
+            None,
+            None,
+            &[],
+            &long_state,
+            &SshCompatOptions::default(),
+        )
+        .expect("build compat pty with long state dir");
+
+        let control_dir = spec.control_dir.as_ref().expect("control dir");
+        assert_ne!(control_dir, &long_state.join(CONTROL_DIR_NAME));
+        assert!(control_dir.is_dir());
+        assert!(
+            control_dir.as_os_str().len() <= MAX_CONTROL_DIR_BYTES,
+            "fallback control dir {} ({} bytes) must fit within {MAX_CONTROL_DIR_BYTES} bytes",
+            control_dir.display(),
+            control_dir.as_os_str().len()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(control_dir)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "fallback control dir must have mode 0700");
+        }
     }
 }
