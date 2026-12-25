@@ -1,0 +1,44 @@
+namespace blood_mux
+
+// The Pane owns the child, not its attached UI. Sequence numbers are generated
+// on actual PTY output; an idle poll never advances the attach cursor.
+pub struct TerminalPane {
+    priv id: u64,
+    priv handle: pty.Pty,
+    priv next_sequence: u64,
+}
+pub struct TerminalChunk { pane_id: u64, sequence: u64, bytes: Vec<u8> }
+pub enum TerminalPoll { Idle, Eof, Output(TerminalChunk) }
+
+pub fn TerminalPane.spawn(id: u64, program: str, args: [str], options: pty.SpawnOptions) -> TerminalPane needs { pty.PtySys } fails { std.sys.IoError } {
+    let handle = pty.Pty.spawn(program, args, options)?
+    TerminalPane { id, handle: move handle, next_sequence: 0 }
+}
+
+pub fn TerminalPane.poll(mut p: TerminalPane, timeout: std.time.Duration) -> TerminalPoll needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let n = try { p.handle.read_within(mut bytes, timeout)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => { return .Idle },
+        e => { fail e },
+    }
+    if n == 0 { return .Eof }
+    let sequence = p.next_sequence
+    p.next_sequence = sequence + 1
+    .Output(TerminalChunk { pane_id: p.id, sequence, bytes: std.bytes.Bytes.into_vec(move bytes) })
+}
+
+pub fn TerminalPane.send(mut p: TerminalPane, bytes: [u8]) needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    p.handle.write_all(bytes)?
+}
+
+pub fn TerminalPane.resize(p: TerminalPane, rows: u16, cols: u16) needs { pty.PtySys } fails { std.sys.IoError } {
+    p.handle.resize(pty.WinSize.new(rows, cols))?
+}
+
+pub fn TerminalPane.close(move p: TerminalPane) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    pty.Pty.close(move p.handle)
+}
+
+pub fn TerminalPane.terminate(move p: TerminalPane) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    pty.Pty.kill_and_close(move p.handle)
+}

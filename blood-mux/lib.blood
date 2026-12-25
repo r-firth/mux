@@ -1,0 +1,109 @@
+namespace blood_mux
+
+// Pane identifiers are local numeric handles for this core. A wire adapter will
+// map the original UUID identifiers before integrating the v13 protocol.
+@derive(Copy, Eq)
+pub enum Direction { Left, Right, Up, Down }
+@derive(Copy, Eq)
+pub enum Axis { Horizontal, Vertical }
+@derive(Copy)
+priv enum Node {
+    Leaf(u64),
+    Split { axis: Axis, ratio: u64, first: u64, second: u64 },
+    Vacant,
+}
+pub struct Layout { priv nodes: Vec<Node> }
+
+pub fn Layout.new(pane: u64) -> Layout {
+    let nodes: Vec<Node> = []
+    nodes.push(Node.Leaf(pane))
+    Layout { nodes }
+}
+
+priv fn Layout.find_leaf(l: Layout, pane: u64) -> Option<u64> {
+    for i in 0..l.nodes.len() {
+        if l.nodes[i] is .Leaf(p) && p == pane { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Layout.contains(l: Layout, pane: u64) -> bool { l.find_leaf(pane).is_some() }
+
+priv fn Layout.allocate(mut l: Layout, node: Node) -> u64 {
+    for i in 0..l.nodes.len() {
+        if l.nodes[i] is .Vacant {
+            l.nodes[i] = node
+            return i
+        }
+    }
+    let i = l.nodes.len()
+    l.nodes.push(node)
+    i
+}
+
+pub fn Layout.split(mut l: Layout, target: u64, pane: u64, direction: Direction) -> bool {
+    if l.contains(pane) { return false }
+    let .Some(at) = l.find_leaf(target) else { return false }
+    let a = l.allocate(Node.Leaf(target))
+    let b = l.allocate(Node.Leaf(pane))
+    let axis = if direction is .Left | .Right { Axis.Horizontal } else { Axis.Vertical }
+    let before = direction is .Left | .Up
+    l.nodes[at] = Node.Split { axis, ratio: 500, first: if before { b } else { a }, second: if before { a } else { b } }
+    true
+}
+
+priv fn collect(l: Layout, at: u64, mut out: Vec<u64>) {
+    match l.nodes[at] {
+        .Leaf(p) => out.push(p),
+        .Split { first, second, .. } => { collect(l, first, mut out)
+            collect(l, second, mut out) },
+        .Vacant => {},
+    }
+}
+
+pub fn Layout.pane_ids(l: Layout) -> Vec<u64> {
+    let out: Vec<u64> = []
+    collect(l, 0, mut out)
+    out
+}
+
+pub fn Layout.remove(mut l: Layout, pane: u64) -> bool {
+    let .Some(at) = l.find_leaf(pane) else { return false }
+    if at == 0 { return false }
+    for i in 0..l.nodes.len() {
+        if l.nodes[i] is .Split { first, second, .. } && (first == at || second == at) {
+            let sibling = if first == at { second } else { first }
+            l.nodes[i] = l.nodes[sibling]
+            l.nodes[at] = .Vacant
+            l.nodes[sibling] = .Vacant
+            return true
+        }
+    }
+    false
+}
+
+priv fn span(l: Layout, at: u64, along: Axis) -> u64 {
+    match l.nodes[at] {
+        .Split { axis, first, second, .. } if axis == along => span(l, first, along) + span(l, second, along),
+        _ => 1,
+    }
+}
+
+priv fn equalize_node(mut l: Layout, at: u64) -> bool {
+    if l.nodes[at] is .Split { axis, ratio, first, second } {
+        let left_changed = equalize_node(mut l, first)
+        let right_changed = equalize_node(mut l, second)
+        let before = span(l, first, axis)
+        let after = span(l, second, axis)
+        let even = std.num.clamp(before * 1000 / (before + after), 100, 900)
+        l.nodes[at] = Node.Split { axis, ratio: even, first, second }
+        return left_changed || right_changed || ratio != even
+    }
+    false
+}
+
+pub fn Layout.equalize(mut l: Layout) -> bool { equalize_node(mut l, 0) }
+
+pub fn Layout.root_ratio(l: Layout) -> u64 {
+    match l.nodes[0] { .Split { ratio, .. } => ratio, _ => 0 }
+}

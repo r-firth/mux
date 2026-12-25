@@ -1,0 +1,38 @@
+namespace blood_mux
+
+// Integration test against an actual local POSIX pseudo-terminal, no shell
+// startup files and no network. Requires native execution; not the Blood VM.
+test "native terminal pane survives fragmented output and resize" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { pty.PtySys, std.os.Libc } {
+        let pane = TerminalPane.spawn(7, "/bin/sh", ["-c", "printf 'READY\\n'; read input; stty size; printf 'VALUE:%s\\n' \"$$input\"; exit 7"], pty.SpawnOptions { env: .Clear([("PATH","/usr/bin:/bin")]) })?
+        errdefer { let _ = TerminalPane.terminate(move pane) }
+        let collected = std.bytes.Bytes.new()
+        let seq: u64 = 0
+        while !std.text.from_utf8_lossy(collected.view_of()).contains("READY") {
+            let .Output(chunk) = pane.poll(std.time.seconds(5i64))? else { fail std.sys.io(std.sys.IoKind.TimedOut, "PTY ready") }
+            assert chunk.pane_id == 7 && chunk.sequence == seq
+            seq = seq + 1
+            collected.push_bytes(chunk.bytes)
+        }
+        pane.resize(42u16, 132u16)?
+        pane.send(b"blood-mux\n")?
+        let done = false
+        while !done {
+            match pane.poll(std.time.seconds(5i64))? {
+                .Output(chunk) => {
+                    assert chunk.pane_id == 7 && chunk.sequence == seq
+                    seq = seq + 1
+                    collected.push_bytes(chunk.bytes)
+                },
+                .Eof => { done = true },
+                .Idle => { fail std.sys.io(std.sys.IoKind.TimedOut, "PTY output") },
+            }
+        }
+        let text = std.text.from_utf8_lossy(collected.view_of())
+        let status = TerminalPane.close(move pane)
+        assert text.contains("42 132")
+        assert text.contains("VALUE:blood-mux")
+        assert status == .Exited(7u32)
+    }
+}

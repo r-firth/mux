@@ -1,0 +1,69 @@
+namespace blood_mux
+
+test "split sides and ordered pane traversal" {
+    let l = Layout.new(10)
+    assert l.split(10, 20, Direction.Right)
+    assert l.split(20, 30, Direction.Up)
+    assert l.split(10, 40, Direction.Left)
+    let ids = l.pane_ids()
+    assert ids.len() == 4
+    assert ids[0] == 40
+    assert ids[1] == 10
+    assert ids[2] == 30
+    assert ids[3] == 20
+}
+
+test "invalid changes are non destructive" {
+    let l = Layout.new(10)
+    assert !l.split(99, 20, Direction.Right)
+    assert !l.split(10, 10, Direction.Right)
+    assert !l.remove(10)
+    assert !l.remove(99)
+    assert l.pane_ids().len() == 1
+}
+
+test "remove collapses parent and preserves sibling tree" {
+    let l = Layout.new(1)
+    assert l.split(1, 2, Direction.Right)
+    assert l.split(2, 3, Direction.Down)
+    assert l.remove(1)
+    assert !l.contains(1)
+    let ids = l.pane_ids()
+    assert ids.len() == 2
+    assert ids[0] == 2
+    assert ids[1] == 3
+    assert l.remove(3)
+    assert l.contains(2)
+    assert !l.remove(2)
+    assert l.split(2, 4, Direction.Left)
+    assert l.pane_ids()[0] == 4
+}
+
+test "equalize shares space per axis like Rust" {
+    let l = Layout.new(1)
+    assert l.split(1, 2, Direction.Right)
+    assert l.split(2, 3, Direction.Right)
+    assert l.equalize()
+    assert l.root_ratio() == 333
+    assert !l.equalize()
+}
+
+test "repeated remove and split reuses space without losing panes" {
+    let l = Layout.new(1)
+    for i in 2..1000 {
+        assert l.split(1, i, Direction.Right)
+        assert l.contains(i)
+        assert l.remove(i)
+        assert l.contains(1)
+        assert !l.contains(i)
+        assert l.pane_ids().len() == 1
+    }
+}
+
+test "perpendicular nested splits each take one horizontal place" {
+    let l = Layout.new(1)
+    assert l.split(1, 2, Direction.Right)
+    assert l.split(1, 3, Direction.Down)
+    assert !l.equalize()
+    assert l.root_ratio() == 500
+}

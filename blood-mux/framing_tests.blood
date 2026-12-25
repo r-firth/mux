@@ -1,0 +1,68 @@
+namespace blood_mux
+
+test "frame is network order and preserves arbitrary terminal bytes" {
+    let payload: Vec<u8> = [0, 255, 27, 91]
+    let .Some(wire) = frame_encode(payload) else { assert false
+        return }
+    assert wire.len() == 8
+    assert wire[0] == 0 && wire[1] == 0 && wire[2] == 0 && wire[3] == 4
+    assert wire[4] == 0 && wire[5] == 255 && wire[6] == 27 && wire[7] == 91
+}
+
+test "decoder survives fragmented header and payload" {
+    let d = FrameDecoder.new()
+    let a: Vec<u8> = [0, 0]
+    let b: Vec<u8> = [0, 3, 27]
+    let c: Vec<u8> = [91, 0]
+    let first = d.feed(a)
+    assert first.consumed == 2 && first.result is .Pending
+    let middle = d.feed(b)
+    assert middle.consumed == 3 && middle.result is .Pending
+    let last = d.feed(c)
+    assert last.consumed == 2
+    match last.result {
+        .Complete(v) => { assert v.len() == 3
+            assert v[0] == 27 && v[1] == 91 && v[2] == 0 },
+        _ => { assert false },
+    }
+}
+
+test "coalesced frames consume exactly one at a time including empty" {
+    let d = FrameDecoder.new()
+    let bytes: Vec<u8> = [0,0,0,0,0,0,0,1,42]
+    let first = d.feed(bytes)
+    assert first.consumed == 4
+    match first.result { .Complete(v) => assert v.len() == 0, _ => { assert false } }
+    let second = d.feed(bytes.slice(4,9))
+    assert second.consumed == 5
+    match second.result { .Complete(v) => assert v.len() == 1 && v[0] == 42, _ => { assert false } }
+}
+
+test "oversized lengths reject before payload allocation and poison stream" {
+    let d = FrameDecoder.new()
+    let bytes: Vec<u8> = [1,0,0,1,99]
+    let step = d.feed(bytes)
+    assert step.consumed == 4 && step.result is .Oversized
+    let future = d.feed(bytes)
+    assert future.consumed == 0 && future.result is .Oversized
+}
+
+test "all possible single split points preserve a frame" {
+    let payload: Vec<u8> = [0,255,27,13,10,42]
+    let .Some(wire) = frame_encode(payload) else { assert false
+        return }
+    for i in 0..wire.len() {
+        let d = FrameDecoder.new()
+        let first = d.feed(wire.slice(0,i))
+        assert first.consumed == i && first.result is .Pending
+        let second = d.feed(wire.slice(i,wire.len()))
+        assert second.consumed == wire.len()-i
+        match second.result {
+            .Complete(v) => {
+                assert v.len() == payload.len()
+                for j in 0..v.len() { assert v[j] == payload[j] }
+            },
+            _ => { assert false },
+        }
+    }
+}

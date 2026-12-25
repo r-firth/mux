@@ -1,0 +1,55 @@
+namespace blood_mux
+
+// Matches the framing envelope in crates/mux-protocol. The bytes inside the
+// frame are opaque here; the Postcard message codec is a separate milestone.
+pub const MAX_FRAME_LENGTH: u64 = 16 * 1024 * 1024
+pub const PROTOCOL_VERSION: u64 = 13
+
+pub fn frame_encode(payload: [u8]) -> Option<Vec<u8>> {
+    if payload.len() > MAX_FRAME_LENGTH { return .None }
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub enum FrameResult { Pending, Complete(Vec<u8>), Oversized }
+pub struct FrameStep { consumed: u64, result: FrameResult }
+pub struct FrameDecoder {
+    priv header_count: u64,
+    priv expected: u64,
+    priv payload: std.bytes.Bytes,
+    priv rejected: bool,
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder { header_count: 0, expected: 0, payload: std.bytes.Bytes.new(), rejected: false }
+}
+
+// Consume at most one frame, retaining partial reads between calls. A length
+// violation invalidates the stream, so trailing bytes cannot be misinterpreted
+// as a subsequent packet. Payload memory is bounded by the original 16 MiB cap.
+pub fn FrameDecoder.feed(mut d: FrameDecoder, input: [u8]) -> FrameStep {
+    if d.rejected { return FrameStep { consumed: 0, result: .Oversized } }
+    let n: u64 = 0
+    while d.header_count < 4 && n < input.len() {
+        d.expected = d.expected * 256 + input[n].to_u64()
+        d.header_count = d.header_count + 1
+        n = n + 1
+    }
+    if d.header_count < 4 { return FrameStep { consumed: n, result: .Pending } }
+    if d.expected > MAX_FRAME_LENGTH {
+        d.rejected = true
+        return FrameStep { consumed: n, result: .Oversized }
+    }
+    let take = std.num.min(d.expected - d.payload.len(), input.len() - n)
+    d.payload.push_bytes(input[n..n+take])
+    n = n + take
+    if d.payload.len() == d.expected {
+        let completed = std.mem.replace(mut d.payload, move std.bytes.Bytes.new())
+        d.expected = 0
+        d.header_count = 0
+        return FrameStep { consumed: n, result: .Complete(std.bytes.Bytes.into_vec(move completed)) }
+    }
+    FrameStep { consumed: n, result: .Pending }
+}

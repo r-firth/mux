@@ -1,0 +1,7 @@
+Package {
+    name: "blood_mux"
+    version: "0.1.0"
+    toolchain: "0.0.21"
+    ffi: Ffi { symbols: [] }
+    deps: [Dep { name: "pty", source: .Blood, allow_ffi: true }]
+}
