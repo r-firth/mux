@@ -74,14 +74,19 @@ version=${version##*@}
   "$contents_dir/Info.plist"
 
 # Ghostty installs the linker name as a symlink to its versioned library. -L
-# makes -type test the file it points to, and cp copies that file.
+# makes -type test the file it points to, and ls -t picks the most recent build.
 ghostty_library=$(find -L "$target_profile_dir/build" \
-  -path '*/out/ghostty/lib/libghostty-vt.dylib' -type f -print | head -n 1)
+  -path '*/out/ghostty/lib/libghostty-vt.dylib' -type f -print0 \
+  | xargs -0 ls -t 2>/dev/null | head -n 1)
 if [ -z "$ghostty_library" ]; then
   echo "vendored libghostty-vt was not produced" >&2
   exit 1
 fi
-cp "$ghostty_library" "$frameworks_dir/libghostty-vt.dylib"
+# Match the exact LC_ID_DYLIB basename (e.g. libghostty-vt.1.dylib on 1.0.x).
+ghostty_dylib_id=$(otool -D "$ghostty_library" | tail -n 1)
+ghostty_dylib_name=$(basename "${ghostty_dylib_id:-libghostty-vt.dylib}")
+rm -f "$frameworks_dir"/libghostty-vt*.dylib
+cp "$ghostty_library" "$frameworks_dir/$ghostty_dylib_name"
 install_name_tool -add_rpath '@executable_path/../Frameworks' "$macos_dir/mux" 2>/dev/null || true
 
 # Generated bundles should not inherit quarantine, Finder metadata, or resource
@@ -106,7 +111,7 @@ sign_code() {
 
 # Sign nested code first, then seal the outer bundle. Using --deep while
 # signing can accidentally apply the app's options to every nested code item.
-sign_code "$frameworks_dir/libghostty-vt.dylib"
+sign_code "$frameworks_dir/$ghostty_dylib_name"
 sign_code "$macos_dir/muxctl"
 sign_code "$app_dir"
 

@@ -31,8 +31,11 @@ pub use ssh_config::{
     read_default_ssh_config,
 };
 pub use tailscale::{
-    DEFAULT_TAILSCALE_TIMEOUT, TailscaleDiscovery, TailscaleNode, discover_tailscale_peers,
-    discover_tailscale_peers_with_timeout, parse_tailscale_status_json, run_tailscale_command,
+    DEFAULT_TAILSCALE_TIMEOUT, TailscaleDiscovery, TailscaleNode, detect_local_tailscale_ipv4,
+    detect_local_tailscale_ipv6, discover_tailscale_peers, discover_tailscale_peers_with_timeout,
+    is_tailscale_ip, is_tailscale_ipv4, is_tailscale_ipv6, local_tailscale_ipv4,
+    parse_ifconfig_tailscale_ipv4, parse_ifconfig_tailscale_ipv6, parse_ip_addr_tailscale_ipv4,
+    parse_tailscale_status_json, run_tailscale_command,
 };
 
 /// Errors produced by host parsing, validation, discovery, or persistence.

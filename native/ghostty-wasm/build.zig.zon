@@ -1,0 +1,17 @@
+.{
+    .name = .mux_ghostty_wasm,
+    .version = "0.1.0",
+    .fingerprint = 0x6f079c2fb929a7eb,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .ghostty = .{
+            .url = "https://github.com/ghostty-org/ghostty/archive/refs/tags/vt-1.0.2.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBCxbdqAWvTbEDu8LHIX61u3JHpYit3s8zjCphO4mh",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

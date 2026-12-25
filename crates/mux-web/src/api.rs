@@ -34,6 +34,7 @@ pub enum AgentKind {
     Aider,
     Goose,
     Droid,
+    Agy,
 }
 
 impl AgentKind {
@@ -51,6 +52,7 @@ impl AgentKind {
             Self::Aider => "Aider",
             Self::Goose => "Goose",
             Self::Droid => "Droid",
+            Self::Agy => "Antigravity",
         }
     }
 }
@@ -240,6 +242,15 @@ pub struct PaneTextResponse {
     pub text: String,
 }
 
+/// `GET /api/v1/panes/{pane_id}/replay`
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PaneReplayResponse {
+    pub pane_id: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub replay_b64: String,
+}
+
 /// A listening TCP port detected on the host.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ListeningPortView {
@@ -328,6 +339,13 @@ pub enum WsClientMessage {
     AttachPane {
         pane_id: String,
     },
+    /// Detach a mobile terminal view from one pane (or all attached panes when
+    /// `pane_id` is `None`), allowing the daemon to restore the desktop pane's
+    /// original terminal size.
+    DetachPane {
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
     Input {
         pane_id: String,
         data_b64: String,
@@ -361,6 +379,10 @@ impl fmt::Debug for WsClientMessage {
                 .finish(),
             Self::AttachPane { pane_id } => f
                 .debug_struct("AttachPane")
+                .field("pane_id", pane_id)
+                .finish(),
+            Self::DetachPane { pane_id } => f
+                .debug_struct("DetachPane")
                 .field("pane_id", pane_id)
                 .finish(),
             Self::Input { pane_id, data_b64 } => f

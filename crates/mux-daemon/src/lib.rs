@@ -12,8 +12,8 @@ mod tunnels;
 pub mod web;
 
 pub use auth::{
-    ServerMetadata, load_or_create_auth_token, read_server_metadata, resolve_tailscale_bind_addr,
-    rotate_auth_token,
+    DesiredListeners, ServerMetadata, load_or_create_auth_token, read_desired_listeners,
+    read_server_metadata, resolve_tailscale_bind_addr, rotate_auth_token, write_desired_listeners,
 };
 pub use server::{DaemonConfig, DaemonServer, ServerError, default_socket_path};
 pub use state::DaemonState;

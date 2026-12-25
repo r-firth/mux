@@ -24,6 +24,8 @@ pub enum HostProbeState {
         rtt_ms: u32,
         sessions: u32,
         waiting_agents: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        host_id: String,
         hostname: String,
         os: String,
         arch: String,
@@ -196,10 +198,22 @@ impl HostCatalog {
     ) -> Self {
         let mut hosts: Vec<CatalogHost> = Vec::new();
         let mut key_to_index: HashMap<String, usize> = HashMap::new();
+        let self_keys: std::collections::HashSet<String> = tailscale
+            .self_node
+            .as_ref()
+            .map(tailscale_node_keys)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let matches_self = |keys: &[String]| keys.iter().any(|key| self_keys.contains(key));
 
-        // 1. Saved entries take top precedence and preserve all user overrides.
+        // 1. Saved entries take top precedence and preserve all user overrides
+        //    (skipping entries that resolve back to this machine's own Tailscale node).
         for entry in saved {
             let keys = entry_keys(entry);
+            if matches_self(&keys) {
+                continue;
+            }
             if let Some(existing_idx) = find_matching_index(&keys, &key_to_index) {
                 register_keys(&keys, existing_idx, &mut key_to_index);
                 continue;
@@ -220,6 +234,9 @@ impl HostCatalog {
                 continue;
             }
             let peer_keys = tailscale_node_keys(peer);
+            if matches_self(&peer_keys) {
+                continue;
+            }
             let metadata = TailscaleMetadata::from(peer);
             if let Some(existing_idx) = find_matching_index(&peer_keys, &key_to_index) {
                 hosts[existing_idx].tailscale = Some(metadata);
@@ -244,6 +261,9 @@ impl HostCatalog {
         // 3. Merge SSH config entries: attach metadata to existing hosts or append new ones.
         for ssh_host in ssh_config {
             let ssh_keys = ssh_config_keys(ssh_host);
+            if matches_self(&ssh_keys) {
+                continue;
+            }
             if let Some(existing_idx) = find_matching_index(&ssh_keys, &key_to_index) {
                 if hosts[existing_idx].ssh_config.is_none() {
                     hosts[existing_idx].ssh_config = Some(ssh_host.clone());
@@ -595,6 +615,7 @@ mod tests {
                     rtt_ms: 15,
                     sessions: 2,
                     waiting_agents: 0,
+                    host_id: "host-native-idle".to_owned(),
                     hostname: "native-idle".to_owned(),
                     os: "linux".to_owned(),
                     arch: "x86_64".to_owned(),
@@ -607,6 +628,7 @@ mod tests {
                     rtt_ms: 40,
                     sessions: 1,
                     waiting_agents: 1,
+                    host_id: "host-native-waiting-1".to_owned(),
                     hostname: "native-waiting-1".to_owned(),
                     os: "macos".to_owned(),
                     arch: "aarch64".to_owned(),
@@ -619,6 +641,7 @@ mod tests {
                     rtt_ms: 60,
                     sessions: 3,
                     waiting_agents: 3,
+                    host_id: "host-native-waiting-3".to_owned(),
                     hostname: "native-waiting-3".to_owned(),
                     os: "linux".to_owned(),
                     arch: "aarch64".to_owned(),
@@ -674,6 +697,7 @@ mod tests {
                 rtt_ms: 9,
                 sessions: 2,
                 waiting_agents: 1,
+                host_id: "host-devbox".to_owned(),
                 hostname: "devbox".to_owned(),
                 os: "linux".to_owned(),
                 arch: "aarch64".to_owned(),
@@ -692,5 +716,47 @@ mod tests {
         let json = serde_json::to_string(&catalog).expect("serialize catalog");
         let restored: HostCatalog = serde_json::from_str(&json).expect("deserialize catalog");
         assert_eq!(restored, catalog);
+    }
+
+    #[test]
+    fn excludes_self_host_from_saved_ssh_config_and_tailscale_peers() {
+        let ts_json = r#"{
+            "BackendState": "Running",
+            "MagicDNSSuffix": "tail123abc.ts.net",
+            "Self": {
+                "ID": "self-id",
+                "HostName": "mac-work",
+                "DNSName": "mac-work.tail123abc.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.88.1.5", "fd7a:115c:a1e0::5"],
+                "Online": true
+            },
+            "Peer": {
+                "peer-personal": {
+                    "ID": "p1",
+                    "HostName": "mac-personal",
+                    "DNSName": "mac-personal.tail123abc.ts.net.",
+                    "OS": "macOS",
+                    "TailscaleIPs": ["100.100.240.348"],
+                    "Online": true
+                }
+            }
+        }"#;
+        let tailscale = parse_tailscale_status_json(ts_json).expect("parse tailscale");
+        let saved = vec![
+            crate::registry::parse_host_uri("mux://100.88.1.5:4800").expect("saved self"),
+            crate::registry::parse_host_uri("ssh://mac-work.tail123abc.ts.net").expect("saved dns"),
+        ];
+        let ssh = vec![SshConfigHost {
+            alias: "mac-work".to_owned(),
+            hostname: Some("mac-work.tail123abc.ts.net".to_owned()),
+            user: Some("ryan".to_owned()),
+            port: Some(22),
+            identity_file: None,
+            proxy_jump: None,
+        }];
+        let catalog = HostCatalog::merge(&saved, &tailscale, &ssh);
+        let ids: Vec<&str> = catalog.hosts.iter().map(|h| h.entry.id.as_str()).collect();
+        assert_eq!(ids, vec!["mac-personal"]);
     }
 }

@@ -634,13 +634,17 @@ impl MuxApp {
     /// active host origin plus every watched peer's agents (deduplicated).
     pub(super) fn all_fleet_agents(&self) -> Vec<TaggedFleetAgent> {
         let active_origin = self.active_host.target.origin();
+        let mut seen_panes = HashSet::with_capacity(self.fleet.len());
         let mut all = self
             .fleet
             .iter()
             .cloned()
-            .map(|agent| TaggedFleetAgent {
-                origin: active_origin.clone(),
-                agent,
+            .map(|agent| {
+                seen_panes.insert(agent.pane_id);
+                TaggedFleetAgent {
+                    origin: active_origin.clone(),
+                    agent,
+                }
             })
             .collect::<Vec<_>>();
         for (origin, agents) in self.peer_fleets.values() {
@@ -648,6 +652,9 @@ impl MuxApp {
                 continue;
             }
             for agent in agents {
+                if !seen_panes.insert(agent.pane_id) {
+                    continue;
+                }
                 all.push(TaggedFleetAgent {
                     origin: origin.clone(),
                     agent: agent.clone(),

@@ -14,6 +14,42 @@ use uuid::Uuid;
 pub const HOST_ID_FILE: &str = "host-id";
 pub const SERVER_TOKEN_FILE: &str = "server-token";
 pub const SERVER_METADATA_FILE: &str = "server.json";
+pub const SERVER_LISTENERS_FILE: &str = "server-listeners.json";
+
+/// Desired network listener configuration written by the GUI so a running
+/// embedded daemon can start, stop, or rebind TCP and Web listeners live
+/// without restarting or interrupting shells.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DesiredListeners {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_listen: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_listen: Option<SocketAddr>,
+    #[serde(default)]
+    pub require_auth_token: bool,
+}
+
+/// Atomically persist `<state_dir>/server-listeners.json` with mode `0600`.
+pub fn write_desired_listeners(state_dir: &Path, listeners: &DesiredListeners) -> io::Result<()> {
+    let mut encoded = serde_json::to_vec_pretty(listeners)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    encoded.push(b'\n');
+    write_private_atomic(state_dir, SERVER_LISTENERS_FILE, &encoded)
+}
+
+/// Read `<state_dir>/server-listeners.json`, returning `Ok(None)` if absent.
+pub fn read_desired_listeners(state_dir: &Path) -> io::Result<Option<DesiredListeners>> {
+    let path = state_dir.join(SERVER_LISTENERS_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let parsed = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            Ok(Some(parsed))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 const TOKEN_RANDOM_BYTES: usize = 32;
 
 /// Non-secret daemon runtime metadata written to `<state_dir>/server.json`
@@ -162,22 +198,11 @@ pub fn local_host_info(host_id: impl Into<String>, hostname: impl Into<String>) 
 
 /// Resolve the local Tailscale IPv4 bind address for `--listen-tailscale`.
 pub fn resolve_tailscale_bind_addr(port: u16) -> Result<SocketAddr, String> {
-    let discovery = mux_hosts::discover_tailscale_peers();
-    if !discovery.available {
-        return Err(
-            "Tailscale is not running or unavailable; cannot resolve --listen-tailscale address"
-                .to_owned(),
-        );
-    }
-    let ipv4 = discovery
-        .self_node
-        .as_ref()
-        .and_then(|node| node.ipv4.as_deref())
-        .ok_or_else(|| "Tailscale self node has no IPv4 address".to_owned())?;
-    let ip: IpAddr = ipv4
-        .parse()
-        .map_err(|err| format!("invalid Tailscale IPv4 address '{ipv4}': {err}"))?;
-    Ok(SocketAddr::new(ip, port))
+    let ip = mux_hosts::local_tailscale_ipv4().ok_or_else(|| {
+        "Tailscale is not running or unavailable; cannot resolve --listen-tailscale address"
+            .to_owned()
+    })?;
+    Ok(SocketAddr::new(IpAddr::V4(ip), port))
 }
 
 fn generate_random_hex_token() -> io::Result<String> {

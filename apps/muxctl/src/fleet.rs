@@ -84,7 +84,7 @@ pub fn hooks(command: Option<HooksCommand>) -> Result<()> {
                 AgentKind::from_command(name)
                     .filter(|kind| AgentKind::HOOKED.contains(kind))
                     .with_context(|| {
-                        format!("Mux has no hooks for `{name}` (claude, codex, copilot)")
+                        format!("Mux has no hooks for `{name}` (claude, codex, copilot, agy)")
                     })
             })
             .collect()

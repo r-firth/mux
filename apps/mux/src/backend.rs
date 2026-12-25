@@ -287,9 +287,26 @@ async fn run(
         connect_target_host(HostTarget::Local, None, None, &state_dir, &local_socket).await?
     };
 
+    let mut local_daemon_host_id: Option<String> = (!connection.active_host.target.is_remote())
+        .then(|| {
+            connection
+                .active_host
+                .host_info
+                .as_ref()
+                .map(|info| info.host_id.clone())
+        })
+        .flatten()
+        .or_else(|| {
+            mux_daemon::read_server_metadata(&state_dir)
+                .ok()
+                .flatten()
+                .map(|meta| meta.host_id)
+        });
+
     connection.publish_initial_state(events).await?;
     fleet_watchers.reconcile(
-        &connection.active_host.target,
+        &connection.active_host,
+        local_daemon_host_id.as_deref(),
         &catalog,
         &local_socket,
         events,
@@ -373,8 +390,14 @@ async fn run(
                                 send_event(events, UserEvent::ListeningPorts(Vec::new()))?;
                                 next_conn.publish_initial_state(events).await?;
                                 connection = next_conn;
+                                if !connection.active_host.target.is_remote()
+                                    && let Some(info) = connection.active_host.host_info.as_ref()
+                                {
+                                    local_daemon_host_id = Some(info.host_id.clone());
+                                }
                                 fleet_watchers.reconcile(
-                                    &connection.active_host.target,
+                                    &connection.active_host,
+                                    local_daemon_host_id.as_deref(),
                                     &catalog,
                                     &local_socket,
                                     events,
@@ -502,7 +525,8 @@ async fn run(
                         }
                         send_event(events, UserEvent::HostCatalogUpdated(catalog.clone()))?;
                         fleet_watchers.reconcile(
-                            &connection.active_host.target,
+                            &connection.active_host,
+                            local_daemon_host_id.as_deref(),
                             &catalog,
                             &local_socket,
                             events,
@@ -575,7 +599,8 @@ async fn run(
             connection = recovered;
             connection.publish_initial_state(events).await?;
             fleet_watchers.reconcile(
-                &connection.active_host.target,
+                &connection.active_host,
+                local_daemon_host_id.as_deref(),
                 &catalog,
                 &local_socket,
                 events,
@@ -968,12 +993,31 @@ struct FleetWatcherManager {
 impl FleetWatcherManager {
     fn reconcile(
         &mut self,
-        active_target: &HostTarget,
+        active_host: &ActiveHostState,
+        local_daemon_host_id: Option<&str>,
         catalog: &HostCatalog,
         local_socket: &Path,
         events: &EventSender,
     ) {
-        let mut desired: HashMap<String, (HostOrigin, TransportTarget)> = HashMap::new();
+        let active_target = &active_host.target;
+        let mut excluded_remote_daemon_ids: Vec<String> = Vec::new();
+        if let Some(id) = local_daemon_host_id.filter(|s| !s.is_empty()) {
+            excluded_remote_daemon_ids.push(id.to_owned());
+        }
+        if let Some(active_daemon_id) = active_host
+            .host_info
+            .as_ref()
+            .map(|info| info.host_id.as_str())
+            .filter(|s| !s.is_empty())
+            && !excluded_remote_daemon_ids
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(active_daemon_id))
+        {
+            excluded_remote_daemon_ids.push(active_daemon_id.to_owned());
+        }
+
+        let mut desired: HashMap<String, (HostOrigin, TransportTarget, Vec<String>)> =
+            HashMap::new();
 
         if active_target.is_remote() {
             desired.insert(
@@ -981,17 +1025,29 @@ impl FleetWatcherManager {
                 (
                     HostOrigin::Local,
                     TransportTarget::Unix(local_socket.to_path_buf()),
+                    Vec::new(),
                 ),
             );
         }
 
         for host in &catalog.hosts {
-            if !matches!(host.probe, HostProbeState::NativeMuxd { .. }) {
+            let HostProbeState::NativeMuxd {
+                host_id: ref probed_daemon_id,
+                ..
+            } = host.probe
+            else {
                 continue;
-            }
+            };
             if active_target
                 .id()
                 .is_some_and(|active_id| active_id.eq_ignore_ascii_case(&host.entry.id))
+            {
+                continue;
+            }
+            if !probed_daemon_id.is_empty()
+                && excluded_remote_daemon_ids
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(probed_daemon_id))
             {
                 continue;
             }
@@ -1005,6 +1061,7 @@ impl FleetWatcherManager {
                             ink: host.entry.ink,
                         },
                         target,
+                        excluded_remote_daemon_ids.clone(),
                     ),
                 );
             }
@@ -1028,14 +1085,21 @@ impl FleetWatcherManager {
             }
         });
 
-        for (host_id, (origin, target)) in desired {
+        for (host_id, (origin, target, excluded_ids)) in desired {
             if self.watchers.contains_key(&host_id) {
                 continue;
             }
             let watcher_events = events.clone();
             let watcher_host_id = host_id.clone();
             let handle = tokio::spawn(async move {
-                run_peer_fleet_watcher(watcher_host_id, origin, target, watcher_events).await;
+                run_peer_fleet_watcher(
+                    watcher_host_id,
+                    origin,
+                    target,
+                    excluded_ids,
+                    watcher_events,
+                )
+                .await;
             });
             self.watchers.insert(host_id, handle);
         }
@@ -1052,6 +1116,7 @@ async fn run_peer_fleet_watcher(
     host_id: String,
     origin: HostOrigin,
     target: TransportTarget,
+    excluded_daemon_ids: Vec<String>,
     events: EventSender,
 ) {
     let mut retry_delay = Duration::from_secs(5);
@@ -1062,6 +1127,17 @@ async fn run_peer_fleet_watcher(
         )
         .await
         {
+            let remote_daemon_id = client.host_info().host_id.as_str();
+            if !remote_daemon_id.is_empty()
+                && excluded_daemon_ids
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(remote_daemon_id))
+            {
+                let _ = events.send_blocking(UserEvent::RemoteFleetDisconnected {
+                    host_id: host_id.clone(),
+                });
+                return;
+            }
             retry_delay = Duration::from_secs(5);
             if let Ok(agents) = client.list_fleet().await {
                 let _ = events.send_blocking(UserEvent::RemoteFleet {
@@ -2069,6 +2145,7 @@ pub fn build_daemon_config(state_dir: PathBuf) -> mux_daemon::DaemonConfig {
     let mut config = mux_daemon::DaemonConfig::in_state_dir(state_dir);
     config.tcp_listen = resolved.tcp_listen;
     config.web_listen = resolved.web_listen;
+    config.require_auth_token = resolved.require_auth_token || auth_token.is_some();
     config.auth_token = auth_token;
     config
 }

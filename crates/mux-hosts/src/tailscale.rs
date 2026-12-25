@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -158,13 +158,398 @@ pub fn discover_tailscale_peers() -> TailscaleDiscovery {
     discover_tailscale_peers_with_timeout(DEFAULT_TAILSCALE_TIMEOUT)
 }
 
+/// Returns `true` when `ip` belongs to Tailscale's private address space:
+/// IPv4 CGNAT `100.64.0.0/10` (`100.64.0.0`..=`100.127.255.255`) or Tailscale's
+/// ULA IPv6 prefix `fd7a:115c:a1e0::/48`.
+#[must_use]
+pub const fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_tailscale_ipv4(v4),
+        IpAddr::V6(v6) => is_tailscale_ipv6(v6),
+    }
+}
+
+/// Returns `true` when `ip` lies in Tailscale's CGNAT `100.64.0.0/10` range.
+#[must_use]
+pub const fn is_tailscale_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (b & 0b1100_0000) == 64
+}
+
+/// Returns `true` when `ip` lies in Tailscale's `fd7a:115c:a1e0::/48` ULA range.
+#[must_use]
+pub const fn is_tailscale_ipv6(ip: Ipv6Addr) -> bool {
+    let [a, b, c, ..] = ip.segments();
+    a == 0xfd7a && b == 0x115c && c == 0xa1e0
+}
+
+/// Fast local Tailscale IPv4 lookup.
+///
+/// Priority order:
+/// 1. Local `UP,RUNNING` tunnel interface carrying BOTH `100.64.0.0/10` IPv4 and
+///    Tailscale's unique `fd7a:115c:a1e0::/48` IPv6 (sub-5ms, immune to corporate
+///    VPNs like Zscaler/WARP/GlobalProtect that also use `100.64.0.0/10`).
+/// 2. Authoritative `tailscale status --json` `Self.TailscaleIPs` IPv4 (handles
+///    tailnets where IPv6 is disabled without picking a corporate VPN `utun`).
+/// 3. Fallback `UP,RUNNING` tunnel interface with `100.64.0.0/10` if the CLI is
+///    unreachable.
+#[must_use]
+pub fn local_tailscale_ipv4() -> Option<Ipv4Addr> {
+    let (confirmed, fallback) = detect_local_tailscale_ipv4_candidates();
+    if let Some(ip) = confirmed {
+        return Some(ip);
+    }
+    let discovery = discover_tailscale_peers_with_timeout(Duration::from_secs(2));
+    if discovery.available
+        && let Some(ip) = discovery
+            .self_node
+            .and_then(|node| node.ipv4)
+            .and_then(|raw| raw.parse::<Ipv4Addr>().ok())
+    {
+        return Some(ip);
+    }
+    fallback
+}
+
+/// Inspect local network interfaces (`ifconfig` on macOS/BSD, `ip` on Linux)
+/// for an active Tailscale tunnel IPv4 address in `100.64.0.0/10`.
+#[must_use]
+pub fn detect_local_tailscale_ipv4() -> Option<Ipv4Addr> {
+    let (confirmed, fallback) = detect_local_tailscale_ipv4_candidates();
+    confirmed.or(fallback)
+}
+
+fn detect_local_tailscale_ipv4_candidates() -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        for bin in ["/sbin/ifconfig", "ifconfig"] {
+            if let Ok(output) = Command::new(bin)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+            {
+                return parse_ifconfig_tailscale_ipv4_split(text);
+            }
+        }
+        (None, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for bin in ["/sbin/ip", "/usr/sbin/ip", "ip"] {
+            if let Ok(output) = Command::new(bin)
+                .args(["-o", "addr", "show", "up"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+            {
+                return parse_ip_addr_tailscale_ipv4_split(text);
+            }
+        }
+        (None, None)
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "linux"
+    )))]
+    {
+        (None, None)
+    }
+}
+
+/// Parse `ifconfig` output and return the local Tailscale IPv4 address.
+///
+/// Prefers an `UP` tunnel interface (`utun*` / `tailscale*`) that also carries
+/// Tailscale's unique `fd7a:115c:a1e0::/48` IPv6 prefix, falling back to any
+/// `UP` tunnel interface with a `100.64.0.0/10` IPv4 address.
+#[must_use]
+pub fn parse_ifconfig_tailscale_ipv4(output: &str) -> Option<Ipv4Addr> {
+    let (confirmed, fallback) = parse_ifconfig_tailscale_ipv4_split(output);
+    confirmed.or(fallback)
+}
+
+fn parse_ifconfig_tailscale_ipv4_split(output: &str) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
+    let mut current_iface = String::new();
+    let mut current_up = false;
+    let mut current_v4: Option<Ipv4Addr> = None;
+    let mut current_has_ts_v6 = false;
+    let mut confirmed_v4: Option<Ipv4Addr> = None;
+    let mut fallback_v4: Option<Ipv4Addr> = None;
+
+    let finalize = |iface: &str,
+                    up: bool,
+                    v4: Option<Ipv4Addr>,
+                    has_ts_v6: bool,
+                    confirmed: &mut Option<Ipv4Addr>,
+                    fallback: &mut Option<Ipv4Addr>| {
+        let Some(ip) = v4 else {
+            return;
+        };
+        if !up {
+            return;
+        }
+        let is_tunnel = iface.starts_with("utun") || iface.starts_with("tailscale");
+        if has_ts_v6 && confirmed.is_none() {
+            *confirmed = Some(ip);
+        } else if is_tunnel && fallback.is_none() {
+            *fallback = Some(ip);
+        }
+    };
+
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            finalize(
+                &current_iface,
+                current_up,
+                current_v4,
+                current_has_ts_v6,
+                &mut confirmed_v4,
+                &mut fallback_v4,
+            );
+            current_iface.clear();
+            current_up = false;
+            current_v4 = None;
+            current_has_ts_v6 = false;
+            if let Some((name, rest)) = line.split_once(':') {
+                name.trim().clone_into(&mut current_iface);
+                current_up = rest.contains("UP") && rest.contains("RUNNING");
+            }
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet ") {
+            if let Some(token) = rest.split_whitespace().next()
+                && let Ok(ip) = token.parse::<Ipv4Addr>()
+                && is_tailscale_ipv4(ip)
+            {
+                current_v4 = Some(ip);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("inet6 ")
+            && let Some(token) = rest.split_whitespace().next()
+        {
+            let bare = token.split('%').next().unwrap_or(token);
+            if let Ok(ip) = bare.parse::<Ipv6Addr>()
+                && is_tailscale_ipv6(ip)
+            {
+                current_has_ts_v6 = true;
+            }
+        }
+    }
+
+    finalize(
+        &current_iface,
+        current_up,
+        current_v4,
+        current_has_ts_v6,
+        &mut confirmed_v4,
+        &mut fallback_v4,
+    );
+    (confirmed_v4, fallback_v4)
+}
+
+/// Parse `ip -o addr show up` output (Linux) for the local Tailscale IPv4 address.
+#[must_use]
+pub fn parse_ip_addr_tailscale_ipv4(output: &str) -> Option<Ipv4Addr> {
+    let (confirmed, fallback) = parse_ip_addr_tailscale_ipv4_split(output);
+    confirmed.or(fallback)
+}
+
+fn parse_ip_addr_tailscale_ipv4_split(output: &str) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
+    let mut iface_v4: BTreeMap<String, Ipv4Addr> = BTreeMap::new();
+    let mut iface_ts_v6: BTreeMap<String, bool> = BTreeMap::new();
+
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let _idx = parts.next();
+        let Some(iface) = parts.next() else {
+            continue;
+        };
+        let Some(family) = parts.next() else {
+            continue;
+        };
+        let Some(addr_cidr) = parts.next() else {
+            continue;
+        };
+        let bare = addr_cidr.split('/').next().unwrap_or(addr_cidr);
+        match family {
+            "inet" => {
+                if let Ok(ip) = bare.parse::<Ipv4Addr>()
+                    && is_tailscale_ipv4(ip)
+                {
+                    iface_v4.entry(iface.to_owned()).or_insert(ip);
+                }
+            }
+            "inet6" => {
+                if let Ok(ip) = bare.parse::<Ipv6Addr>()
+                    && is_tailscale_ipv6(ip)
+                {
+                    iface_ts_v6.insert(iface.to_owned(), true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut confirmed = None;
+    let mut fallback = None;
+    for (iface, ip) in &iface_v4 {
+        if iface_ts_v6.get(iface).copied().unwrap_or(false) && confirmed.is_none() {
+            confirmed = Some(*ip);
+        } else if (iface.starts_with("tailscale") || iface.starts_with("utun"))
+            && fallback.is_none()
+        {
+            fallback = Some(*ip);
+        }
+    }
+    (confirmed, fallback)
+}
+
+/// Parse `ifconfig` output and return the local Tailscale IPv6 address
+/// (`fd7a:115c:a1e0::/48`) on an `UP,RUNNING` interface, if present.
+#[must_use]
+pub fn parse_ifconfig_tailscale_ipv6(output: &str) -> Option<Ipv6Addr> {
+    let mut current_up = false;
+    for line in output.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            current_up = line
+                .split_once(':')
+                .is_some_and(|(_, rest)| rest.contains("UP") && rest.contains("RUNNING"));
+            continue;
+        }
+        if !current_up {
+            continue;
+        }
+        if let Some(rest) = line.trim().strip_prefix("inet6 ")
+            && let Some(token) = rest.split_whitespace().next()
+        {
+            let bare = token.split('%').next().unwrap_or(token);
+            if let Ok(ip) = bare.parse::<Ipv6Addr>()
+                && is_tailscale_ipv6(ip)
+            {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
+/// Fast local Tailscale IPv6 (`fd7a:115c:a1e0::/48`) lookup from local interfaces.
+#[must_use]
+pub fn detect_local_tailscale_ipv6() -> Option<Ipv6Addr> {
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        for bin in ["/sbin/ifconfig", "ifconfig"] {
+            if let Ok(output) = Command::new(bin)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+                && let Some(ip) = parse_ifconfig_tailscale_ipv6(text)
+            {
+                return Some(ip);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for bin in ["/sbin/ip", "/usr/sbin/ip", "ip"] {
+            if let Ok(output) = Command::new(bin)
+                .args(["-6", "-o", "addr", "show", "up"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && output.status.success()
+                && let Ok(text) = std::str::from_utf8(&output.stdout)
+            {
+                for line in text.lines() {
+                    let mut parts = line.split_whitespace();
+                    let _idx = parts.next();
+                    let _iface = parts.next();
+                    let Some(family) = parts.next() else {
+                        continue;
+                    };
+                    let Some(addr_cidr) = parts.next() else {
+                        continue;
+                    };
+                    if family == "inet6" {
+                        let bare = addr_cidr.split('/').next().unwrap_or(addr_cidr);
+                        if let Ok(ip) = bare.parse::<Ipv6Addr>()
+                            && is_tailscale_ipv6(ip)
+                        {
+                            return Some(ip);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "linux"
+    )))]
+    {
+        None
+    }
+}
+
 /// Discover Tailscale peers with a custom command timeout.
 #[must_use]
 pub fn discover_tailscale_peers_with_timeout(timeout: Duration) -> TailscaleDiscovery {
+    let mut last_parsed: Option<TailscaleDiscovery> = None;
     for candidate in candidate_tailscale_binaries() {
         if let Some(discovery) = try_run_tailscale_binary(&candidate, timeout) {
-            return discovery;
+            if discovery.available {
+                return discovery;
+            }
+            if discovery.backend_state.is_some() {
+                last_parsed = Some(discovery);
+            }
         }
+    }
+    if let Some(parsed) = last_parsed {
+        return parsed;
+    }
+    // Fall back to local tunnel interface detection so local Tailscale IP
+    // binding & Mobile PWA URLs still work even if the CLI is unreachable.
+    if let Some(ip) = detect_local_tailscale_ipv4() {
+        let ip_str = ip.to_string();
+        return TailscaleDiscovery {
+            self_node: Some(TailscaleNode {
+                id: "local-tailscale".to_owned(),
+                host_name: ip_str.clone(),
+                dns_name: String::new(),
+                os: std::env::consts::OS.to_owned(),
+                tailscale_ips: vec![ip_str.clone()],
+                ipv4: Some(ip_str),
+                ipv6: None,
+                online: true,
+                active: true,
+                is_self: true,
+                tags: Vec::new(),
+                exit_node: false,
+                exit_node_option: false,
+                last_seen: None,
+            }),
+            peers: Vec::new(),
+            tailnet_domain: None,
+            backend_state: Some("Running".to_owned()),
+            available: true,
+        };
     }
     TailscaleDiscovery::unavailable()
 }
@@ -292,18 +677,41 @@ struct RawTailscalePeer {
     os: Option<String>,
     #[serde(rename = "TailscaleIPs", default)]
     tailscale_ips: Option<Vec<String>>,
-    #[serde(rename = "Online", default)]
+    #[serde(
+        rename = "Online",
+        default,
+        deserialize_with = "deserialize_bool_or_null"
+    )]
     online: bool,
-    #[serde(rename = "Active", default)]
+    #[serde(
+        rename = "Active",
+        default,
+        deserialize_with = "deserialize_bool_or_null"
+    )]
     active: bool,
     #[serde(rename = "Tags", default)]
     tags: Option<Vec<String>>,
-    #[serde(rename = "ExitNode", default)]
+    #[serde(
+        rename = "ExitNode",
+        default,
+        deserialize_with = "deserialize_bool_or_null"
+    )]
     exit_node: bool,
-    #[serde(rename = "ExitNodeOption", default)]
+    #[serde(
+        rename = "ExitNodeOption",
+        default,
+        deserialize_with = "deserialize_bool_or_null"
+    )]
     exit_node_option: bool,
     #[serde(rename = "LastSeen", default)]
     last_seen: Option<String>,
+}
+
+fn deserialize_bool_or_null<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(false))
 }
 
 /// Pure parser for the JSON output of `tailscale status --json`.
@@ -330,6 +738,7 @@ pub fn parse_tailscale_status_json(json: &str) -> Result<TailscaleDiscovery, Hos
         .unwrap_or_default()
         .into_iter()
         .map(|(map_key, node)| convert_raw_peer(node, Some(map_key), false))
+        .filter(|node| !is_external_vpn_exit_node(node, tailnet_domain.as_deref()))
         .collect();
 
     peers.sort_by(|a, b| {
@@ -351,6 +760,39 @@ pub fn parse_tailscale_status_json(json: &str) -> Result<TailscaleDiscovery, Hos
         backend_state,
         available,
     })
+}
+
+/// Filter out third-party VPN exit nodes (such as Mullvad VPN add-on exit
+/// nodes in `*.mullvad.ts.net` or tagged `tag:mullvad-exit-node`) so only the
+/// user's own machines appear in Teleport and Mobile PWA peer lists.
+fn is_external_vpn_exit_node(node: &TailscaleNode, tailnet_domain: Option<&str>) -> bool {
+    let dns = node.dns_name.trim_end_matches('.').to_ascii_lowercase();
+    if dns.ends_with(".mullvad.ts.net") || dns == "mullvad.ts.net" {
+        return true;
+    }
+    if node
+        .tags
+        .iter()
+        .any(|tag| tag.to_ascii_lowercase().contains("mullvad"))
+    {
+        return true;
+    }
+    if node.host_name.to_ascii_lowercase().contains(".mullvad.") {
+        return true;
+    }
+    // If we know the user's MagicDNS suffix and this node is an exit-node
+    // option living outside the user's tailnet domain (e.g. another VPN exit
+    // provider), exclude it while keeping the user's own exit nodes.
+    if node.exit_node_option
+        && !dns.is_empty()
+        && let Some(suffix) = tailnet_domain
+    {
+        let suffix_lower = suffix.trim_end_matches('.').to_ascii_lowercase();
+        if !suffix_lower.is_empty() && !dns.ends_with(&format!(".{suffix_lower}")) {
+            return true;
+        }
+    }
+    false
 }
 
 fn convert_raw_peer(
@@ -655,5 +1097,142 @@ mod tests {
         assert_eq!(needs_login.backend_state.as_deref(), Some("NeedsLogin"));
 
         assert!(parse_tailscale_status_json("{not valid json").is_err());
+    }
+
+    #[test]
+    fn tailscale_ip_classification_and_interface_parsers_work() {
+        assert!(is_tailscale_ip("100.64.0.1".parse().expect("ip")));
+        assert!(is_tailscale_ip("100.100.240.348".parse().expect("ip")));
+        assert!(is_tailscale_ip("100.127.255.254".parse().expect("ip")));
+        assert!(!is_tailscale_ip("100.63.255.255".parse().expect("ip")));
+        assert!(!is_tailscale_ip("100.128.0.1".parse().expect("ip")));
+        assert!(!is_tailscale_ip("127.0.0.1".parse().expect("ip")));
+        assert!(!is_tailscale_ip("192.168.1.5".parse().expect("ip")));
+        assert!(is_tailscale_ip(
+            "fd7a:115c:a1e0::f00d:30a".parse().expect("ip6")
+        ));
+        assert!(!is_tailscale_ip("fe80::1".parse().expect("ip6")));
+
+        let mac_ifconfig = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.4.33 netmask 0xfffffc00 broadcast 192.168.7.255
+utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet6 fe80::fc4b:9508:3c5e:a4e7%utun6 prefixlen 64 scopeid 0x18
+\tinet 100.100.240.348 --> 100.100.240.348 netmask 0xffffffff
+\tinet6 fd7a:115c:a1e0::f00d:30a prefixlen 48
+";
+        assert_eq!(
+            parse_ifconfig_tailscale_ipv4(mac_ifconfig),
+            Some(Ipv4Addr::new(100, 76, 152, 69))
+        );
+
+        let linux_ip = "\
+1: lo    inet 127.0.0.1/8 scope host lo
+2: eth0  inet 10.0.0.12/24 brd 10.0.0.255 scope global eth0
+3: tailscale0 inet 100.88.12.3/32 scope global tailscale0
+3: tailscale0 inet6 fd7a:115c:a1e0::1234/128 scope global
+";
+        assert_eq!(
+            parse_ip_addr_tailscale_ipv4(linux_ip),
+            Some(Ipv4Addr::new(100, 88, 12, 3))
+        );
+    }
+
+    #[test]
+    fn null_booleans_in_tailscale_status_json_do_not_fail_parsing() {
+        let json = r#"{
+            "BackendState": "Running",
+            "Self": {
+                "ID": "self-1",
+                "HostName": "Personal Mac",
+                "DNSName": "mac-personal.tail123abc.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.100.240.348"],
+                "Online": null,
+                "Active": null,
+                "ExitNode": null,
+                "ExitNodeOption": null
+            }
+        }"#;
+        let parsed = parse_tailscale_status_json(json).expect("null bools ok");
+        assert!(parsed.available);
+        assert_eq!(
+            parsed.self_node.as_ref().and_then(|n| n.ipv4.as_deref()),
+            Some("100.100.240.348")
+        );
+    }
+
+    #[test]
+    fn filters_out_mullvad_vpn_exit_nodes_while_keeping_own_exit_nodes() {
+        let json = r#"{
+            "BackendState": "Running",
+            "MagicDNSSuffix": "tail123abc.ts.net",
+            "Self": {
+                "ID": "self-1",
+                "HostName": "Personal Mac",
+                "DNSName": "mac-personal.tail123abc.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.100.240.348", "fd7a:115c:a1e0::f00d:30a"],
+                "Online": true
+            },
+            "Peer": {
+                "nodekey:own-box": {
+                    "ID": "own-1",
+                    "HostName": "home-server",
+                    "DNSName": "home-server.tail123abc.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.76.152.70"],
+                    "Online": true,
+                    "ExitNodeOption": true
+                },
+                "nodekey:mullvad-1": {
+                    "ID": "mv-1",
+                    "HostName": "gb-lon-wg-001",
+                    "DNSName": "gb-lon-wg-001.mullvad.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.99.1"],
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "Tags": ["tag:mullvad-exit-node"]
+                },
+                "nodekey:mullvad-2": {
+                    "ID": "mv-2",
+                    "HostName": "us-nyc-wg-301.mullvad.ts.net",
+                    "DNSName": "us-nyc-wg-301.mullvad.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.99.2"],
+                    "Online": true,
+                    "ExitNodeOption": true
+                }
+            }
+        }"#;
+        let parsed = parse_tailscale_status_json(json).expect("parse with mullvad");
+        assert_eq!(parsed.peers.len(), 1);
+        assert_eq!(parsed.peers[0].host_name, "home-server");
+    }
+
+    #[test]
+    fn corporate_vpn_cgnat_utun_is_not_treated_as_confirmed_tailscale() {
+        let ifconfig_vpn_only = "\
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1350
+\tinet 100.64.1.9 --> 100.64.1.9 netmask 0xffffffff
+";
+        let (confirmed, fallback) = parse_ifconfig_tailscale_ipv4_split(ifconfig_vpn_only);
+        assert_eq!(confirmed, None);
+        assert_eq!(fallback, Some(Ipv4Addr::new(100, 64, 1, 9)));
+
+        let ifconfig_vpn_and_ts = "\
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1350
+\tinet 100.64.1.9 --> 100.64.1.9 netmask 0xffffffff
+utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 100.88.2.3 --> 100.88.2.3 netmask 0xffffffff
+\tinet6 fd7a:115c:a1e0::2 prefixlen 128
+";
+        let (confirmed, fallback) = parse_ifconfig_tailscale_ipv4_split(ifconfig_vpn_and_ts);
+        assert_eq!(confirmed, Some(Ipv4Addr::new(100, 88, 2, 3)));
+        assert_eq!(fallback, Some(Ipv4Addr::new(100, 64, 1, 9)));
     }
 }

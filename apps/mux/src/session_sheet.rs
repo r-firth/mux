@@ -1252,6 +1252,7 @@ mod tests {
                 rtt_ms: 10,
                 sessions: 2,
                 waiting_agents: waiting,
+                host_id: format!("host-{id}"),
                 hostname: id.to_owned(),
                 os: "linux".to_owned(),
                 arch: "aarch64".to_owned(),

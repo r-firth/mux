@@ -39,14 +39,15 @@ trap cleanup EXIT HUP INT TERM
 ditto -x -k "$archive_directory/$archive_name" "$verification_directory"
 app="$verification_directory/Mux.app"
 executable="$app/Contents/MacOS/mux"
-ghostty="$app/Contents/Frameworks/libghostty-vt.dylib"
+ghostty=$(find "$app/Contents/Frameworks" -maxdepth 1 -name 'libghostty-vt*.dylib' -type f -print | head -n 1)
+ghostty_name=$(basename "${ghostty:-libghostty-vt.dylib}")
 plist="$app/Contents/Info.plist"
 app_icon="$app/Contents/Resources/AppIcon.icns"
 asset_catalog="$app/Contents/Resources/Assets.car"
 
 [ -x "$executable" ] || fail "bundle executable is missing"
 [ -x "$app/Contents/MacOS/muxctl" ] || fail "bundled muxctl is missing"
-[ -f "$ghostty" ] || fail "bundled libghostty-vt is missing"
+[ -n "$ghostty" ] && [ -f "$ghostty" ] || fail "bundled libghostty-vt is missing"
 [ -f "$plist" ] || fail "Info.plist is missing"
 [ -f "$app_icon" ] || fail "app icon is missing"
 [ -f "$asset_catalog" ] || fail "asset catalog is missing"
@@ -77,8 +78,8 @@ case "$build_number" in
   '' | *[!0-9]*) fail "bundle build number is not numeric: $build_number" ;;
 esac
 
-otool -L "$executable" | grep -Fq '@rpath/libghostty-vt.dylib' ||
-  fail "Mux does not link the bundled libghostty through @rpath"
+otool -L "$executable" | grep -Fq "@rpath/$ghostty_name" ||
+  fail "Mux does not link the bundled libghostty through @rpath/$ghostty_name"
 otool -l "$executable" | grep -Fq '@executable_path/../Frameworks' ||
   fail "Mux does not carry the app Frameworks runtime search path"
 codesign --verify --deep --strict --verbose=2 "$app"

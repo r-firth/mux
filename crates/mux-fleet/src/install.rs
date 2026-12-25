@@ -47,6 +47,7 @@ pub struct Homes {
     pub claude: PathBuf,
     pub codex: PathBuf,
     pub copilot: PathBuf,
+    pub agy: PathBuf,
 }
 
 impl Homes {
@@ -63,6 +64,7 @@ impl Homes {
             claude: place("CLAUDE_CONFIG_DIR", ".claude"),
             codex: place("CODEX_HOME", ".codex"),
             copilot: place("COPILOT_HOME", ".copilot"),
+            agy: place("AGY_CONFIG_DIR", ".gemini/config"),
         }
     }
 
@@ -84,6 +86,7 @@ impl Homes {
             AgentKind::Claude => Some(&self.claude),
             AgentKind::Codex => Some(&self.codex),
             AgentKind::Copilot => Some(&self.copilot),
+            AgentKind::Agy => Some(&self.agy),
             _ => None,
         }
     }
@@ -95,6 +98,7 @@ impl Homes {
             AgentKind::Claude => Some(self.claude.join("settings.json")),
             AgentKind::Codex => Some(self.codex.join("hooks.json")),
             AgentKind::Copilot => Some(self.copilot.join("hooks").join("mux.json")),
+            AgentKind::Agy => Some(self.agy.join("hooks.json")),
             _ => None,
         }
     }
@@ -156,6 +160,13 @@ fn timeout_seconds(kind: AgentKind, event: &str) -> u64 {
 /// The command a hook runs for `event`.
 #[must_use]
 pub fn hook_command(kind: AgentKind, event: &str) -> String {
+    if kind == AgentKind::Agy {
+        // Antigravity CLI expects a JSON object on stdout from every hook.
+        return format!(
+            "([ -z \"$MUX_PANE_ID\" ] || {MARK}{} {event} 2>/dev/null || true); printf '{{}}'",
+            kind.command()
+        );
+    }
     format!(
         "[ -z \"$MUX_PANE_ID\" ] || {MARK}{} {event} 2>/dev/null || true",
         kind.command()
@@ -254,12 +265,16 @@ pub fn uninstall(kind: AgentKind, homes: &Homes) -> Result<bool, InstallError> {
         return Ok(true);
     }
     let mut wanted = current.clone();
-    strip(&file, &mut wanted)?;
+    if kind == AgentKind::Agy {
+        strip_agy(&file, &mut wanted)?;
+    } else {
+        strip(&file, &mut wanted)?;
+    }
     if wanted == current {
         return Ok(false);
     }
     let emptied = wanted.as_object().is_some_and(Map::is_empty);
-    if emptied && kind == AgentKind::Codex {
+    if emptied && matches!(kind, AgentKind::Codex | AgentKind::Agy) {
         // A hooks file with only Mux's hooks in it was Mux's making.
         std::fs::remove_file(&file).map_err(|source| InstallError::Io {
             path: file.clone(),
@@ -287,6 +302,42 @@ fn with_hooks(kind: AgentKind, file: &Path, current: &Value) -> Result<Value, In
             );
         }
         return Ok(json!({ "version": 1, "hooks": hooks }));
+    }
+    if kind == AgentKind::Agy {
+        strip_agy(file, &mut wanted)?;
+        let root = wanted
+            .as_object_mut()
+            .ok_or_else(|| InstallError::Unexpected {
+                path: file.to_path_buf(),
+                reason: "it does not hold an object".to_owned(),
+            })?;
+        let flat = |event: &str| {
+            json!([{
+                "type": "command",
+                "command": hook_command(AgentKind::Agy, event),
+                "timeout": TIMEOUT_SECONDS,
+            }])
+        };
+        let grouped = |event: &str| {
+            json!([{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": hook_command(AgentKind::Agy, event),
+                    "timeout": TIMEOUT_SECONDS,
+                }],
+            }])
+        };
+        root.insert(
+            "mux".to_owned(),
+            json!({
+                "SessionStart": flat("SessionStart"),
+                "PreInvocation": flat("PreInvocation"),
+                "PostToolUse": grouped("PostToolUse"),
+                "Stop": flat("Stop"),
+            }),
+        );
+        return Ok(wanted);
     }
     strip(file, &mut wanted)?;
     let unexpected = |reason: &str| InstallError::Unexpected {
@@ -317,6 +368,19 @@ fn with_hooks(kind: AgentKind, file: &Path, current: &Value) -> Result<Value, In
             .push(json!({ "hooks": [handler] }));
     }
     Ok(wanted)
+}
+
+fn strip_agy(file: &Path, settings: &mut Value) -> Result<(), InstallError> {
+    let root = settings
+        .as_object_mut()
+        .ok_or_else(|| InstallError::Unexpected {
+            path: file.to_path_buf(),
+            reason: "it does not hold an object".to_owned(),
+        })?;
+    if root.get("mux").is_some_and(mentions_mux) {
+        root.remove("mux");
+    }
+    Ok(())
 }
 
 /// Take Mux's handlers out of a settings file's `hooks`, and with them
@@ -677,5 +741,32 @@ mod tests {
         assert!(install(AgentKind::Claude, &homes).expect("install"));
         assert!(std::fs::symlink_metadata(&link).expect("link").is_symlink());
         assert!(mentions_mux(&read_json(&dotfiles.join("claude.json"))));
+    }
+
+    #[test]
+    fn agy_hooks_install_preserve_other_hooks_and_uninstall_cleanly() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let homes = homes(root.path());
+        std::fs::create_dir_all(&homes.agy).expect("agy config dir");
+        let file = homes.agy.join("hooks.json");
+        std::fs::write(&file, r#"{"user-lint":{"Stop":[]}}"#).expect("seed user hook");
+
+        assert_eq!(status(AgentKind::Agy, &homes), HookStatus::Missing);
+        assert!(install(AgentKind::Agy, &homes).expect("install agy"));
+        assert_eq!(status(AgentKind::Agy, &homes), HookStatus::Installed);
+
+        let installed = read_json(&file);
+        assert!(installed.get("user-lint").is_some());
+        assert_eq!(
+            installed["mux"]["PreInvocation"][0]["command"],
+            hook_command(AgentKind::Agy, "PreInvocation")
+        );
+        assert_eq!(installed["mux"]["PostToolUse"][0]["matcher"], "*");
+
+        assert!(uninstall(AgentKind::Agy, &homes).expect("uninstall agy"));
+        assert_eq!(status(AgentKind::Agy, &homes), HookStatus::Missing);
+        let remaining = read_json(&file);
+        assert!(remaining.get("mux").is_none());
+        assert!(remaining.get("user-lint").is_some());
     }
 }

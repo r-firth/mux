@@ -868,13 +868,13 @@ int32_t mux_ghostty_terminal_set_selection(
       .tag = GHOSTTY_POINT_TAG_VIEWPORT,
       .value = {.coordinate = {.x = focus_x, .y = focus_y}},
   };
-  GhosttyGridRef anchor = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  GhosttyGridRef focus = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  GhosttyGridRef anchor = {0};
+  GhosttyGridRef focus = {0};
   GhosttyResult result = ghostty_terminal_grid_ref(terminal, anchor_point, &anchor);
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
   result = ghostty_terminal_grid_ref(terminal, focus_point, &focus);
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+  GhosttySelection selection = {0};
   selection.start = anchor;
   selection.end = focus;
   selection.rectangle = rectangular;
@@ -911,13 +911,13 @@ int32_t mux_ghostty_terminal_select_rows(
       .tag = GHOSTTY_POINT_TAG_SCREEN,
       .value = {.coordinate = {.x = (uint16_t)(cols - 1), .y = last}},
   };
-  GhosttyGridRef first_ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
-  GhosttyGridRef last_ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  GhosttyGridRef first_ref = {0};
+  GhosttyGridRef last_ref = {0};
   result = ghostty_terminal_grid_ref(terminal, first_point, &first_ref);
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
   result = ghostty_terminal_grid_ref(terminal, last_point, &last_ref);
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+  GhosttySelection selection = {0};
   selection.start = first_ref;
   selection.end = last_ref;
   selection.rectangle = false;
@@ -1040,7 +1040,7 @@ static GhosttyResult selection_gesture_status(
       &autoscroll);
   if (result != GHOSTTY_SUCCESS) return result;
 
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+  GhosttySelection selection = {0};
   result = ghostty_terminal_get(
       terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &selection);
   if (result == GHOSTTY_SUCCESS) {
@@ -1062,7 +1062,7 @@ static GhosttyResult set_viewport_ref(
       .tag = GHOSTTY_POINT_TAG_VIEWPORT,
       .value = {.coordinate = {.x = x, .y = y}},
   };
-  GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+  GhosttyGridRef ref = {0};
   GhosttyResult result = ghostty_terminal_grid_ref(terminal, point, &ref);
   if (result != GHOSTTY_SUCCESS) return result;
   return ghostty_selection_gesture_event_set(
@@ -1074,7 +1074,7 @@ static GhosttyResult install_gesture_selection(
     GhosttySelectionGesture gesture,
     GhosttySelectionGestureEvent event,
     bool clear_when_empty) {
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+  GhosttySelection selection = {0};
   GhosttyResult result = ghostty_selection_gesture_event(
       gesture, terminal, event, &selection);
   if (result == GHOSTTY_NO_VALUE) {
@@ -1289,22 +1289,38 @@ int32_t mux_ghostty_terminal_selected_text(
   *out_len = 0;
   *out_has_selection = false;
   GhosttyTerminal terminal = (GhosttyTerminal)raw_terminal;
-  GhosttySelection selection = GHOSTTY_INIT_SIZED(GhosttySelection);
+  GhosttySelection selection = {0};
   GhosttyResult result = ghostty_terminal_get(
       terminal, GHOSTTY_TERMINAL_DATA_SELECTION, &selection);
   if (result == GHOSTTY_NO_VALUE) return (int32_t)GHOSTTY_SUCCESS;
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
 
-  GhosttyTerminalSelectionFormatOptions options =
-      GHOSTTY_INIT_SIZED(GhosttyTerminalSelectionFormatOptions);
-  options.emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
-  options.unwrap = true;
-  options.trim = true;
-  options.selection = &selection;
+  GhosttyFormatter formatter = NULL;
+  result = ghostty_formatter_terminal_new(NULL, &formatter, terminal);
+  if (result != GHOSTTY_SUCCESS) return (int32_t)result;
+  GhosttyFormatterFormat emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+  bool unwrap = true;
+  bool trim = true;
+  result = ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_EMIT, &emit);
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_set(
+        formatter, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap);
+  }
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_set(
+        formatter, GHOSTTY_FORMATTER_OPT_TRIM, &trim);
+  }
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_set(
+        formatter, GHOSTTY_FORMATTER_OPT_SELECTION, &selection);
+  }
   uint8_t *ghostty_bytes = NULL;
   size_t ghostty_len = 0;
-  result = ghostty_terminal_selection_format_alloc(
-      terminal, NULL, options, &ghostty_bytes, &ghostty_len);
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_format_alloc(
+        formatter, NULL, &ghostty_bytes, &ghostty_len);
+  }
+  ghostty_formatter_free(formatter);
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
 
   uint8_t *copy = NULL;
@@ -1334,22 +1350,28 @@ int32_t mux_ghostty_terminal_screen_text(
   }
   *out_bytes = NULL;
   *out_len = 0;
-  GhosttyFormatterTerminalOptions options =
-      GHOSTTY_INIT_SIZED(GhosttyFormatterTerminalOptions);
-  options.emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
-  options.unwrap = false;
-  options.trim = true;
-  options.extra.size = sizeof(GhosttyFormatterTerminalExtra);
-  options.extra.screen.size = sizeof(GhosttyFormatterScreenExtra);
-  options.selection = NULL;
   GhosttyFormatter formatter = NULL;
   GhosttyResult result = ghostty_formatter_terminal_new(
-      NULL, &formatter, (GhosttyTerminal)raw_terminal, options);
+      NULL, &formatter, (GhosttyTerminal)raw_terminal);
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
+  GhosttyFormatterFormat emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+  bool unwrap = false;
+  bool trim = true;
+  result = ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_EMIT, &emit);
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_set(
+        formatter, GHOSTTY_FORMATTER_OPT_UNWRAP, &unwrap);
+  }
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_set(
+        formatter, GHOSTTY_FORMATTER_OPT_TRIM, &trim);
+  }
   uint8_t *ghostty_bytes = NULL;
   size_t ghostty_len = 0;
-  result = ghostty_formatter_format_alloc(
-      formatter, NULL, &ghostty_bytes, &ghostty_len);
+  if (result == GHOSTTY_SUCCESS) {
+    result = ghostty_formatter_format_alloc(
+        formatter, NULL, &ghostty_bytes, &ghostty_len);
+  }
   ghostty_formatter_free(formatter);
   if (result != GHOSTTY_SUCCESS) return (int32_t)result;
 
@@ -1400,7 +1422,7 @@ int32_t mux_ghostty_terminal_encode_paste(
   }
   size_t written = 0;
   result = ghostty_paste_encode(
-      scratch, len, mode.value, (char *)encoded, capacity, &written);
+      scratch, len, mode.value, encoded, capacity, &written);
   free(scratch);
   if (result != GHOSTTY_SUCCESS) {
     free(encoded);
@@ -1439,7 +1461,7 @@ int32_t mux_ghostty_terminal_prompt_rows(
         .tag = GHOSTTY_POINT_TAG_SCREEN,
         .value = {.coordinate = {.x = 0, .y = y}},
     };
-    GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef ref = {0};
     if (ghostty_terminal_grid_ref(terminal, point, &ref) != GHOSTTY_SUCCESS) {
       continue;
     }
@@ -1520,7 +1542,7 @@ int32_t mux_ghostty_terminal_row_text(
         .tag = GHOSTTY_POINT_TAG_SCREEN,
         .value = {.coordinate = {.x = x, .y = y}},
     };
-    GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+    GhosttyGridRef ref = {0};
     result = ghostty_terminal_grid_ref(terminal, point, &ref);
     if (result != GHOSTTY_SUCCESS) {
       free(text);
@@ -1562,13 +1584,13 @@ void mux_ghostty_terminal_scroll_viewport(
   memset(&scroll, 0, sizeof(scroll));
   switch (tag) {
     case 0:
-      scroll.tag = GHOSTTY_SCROLL_VIEWPORT_TOP;
+      scroll.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP;
       break;
     case 1:
-      scroll.tag = GHOSTTY_SCROLL_VIEWPORT_BOTTOM;
+      scroll.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
       break;
     case 2:
-      scroll.tag = GHOSTTY_SCROLL_VIEWPORT_DELTA;
+      scroll.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
       scroll.value.delta = (intptr_t)value;
       break;
     default:
@@ -1679,10 +1701,10 @@ int32_t mux_ghostty_key_encoder_encode(
       (out_capacity > 0 && out_bytes == NULL) || action > 2) {
     return (int32_t)GHOSTTY_INVALID_VALUE;
   }
-  ghostty_key_encoder_setopt_from_terminal(
+  ghostty_key_encoder_set_from_terminal(
       input->encoder, (GhosttyTerminal)raw_terminal);
   GhosttyOptionAsAlt option_as_alt = GHOSTTY_OPTION_AS_ALT_TRUE;
-  ghostty_key_encoder_setopt(
+  ghostty_key_encoder_set(
       input->encoder,
       GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT,
       &option_as_alt);
@@ -1692,16 +1714,17 @@ int32_t mux_ghostty_key_encoder_encode(
   ghostty_key_event_set_mods(input->event, modifiers);
   ghostty_key_event_set_consumed_mods(input->event, consumed_modifiers);
   ghostty_key_event_set_composing(input->event, composing);
-  ghostty_key_event_set_utf8(
-      input->event,
-      utf8_len == 0 ? NULL : (const char *)utf8,
-      utf8_len);
+  GhosttyString utf8_str = {
+      .ptr = utf8_len == 0 ? NULL : utf8,
+      .len = utf8_len,
+  };
+  ghostty_key_event_set_utf8(input->event, utf8_str);
   ghostty_key_event_set_unshifted_codepoint(
       input->event, unshifted_codepoint);
   return (int32_t)ghostty_key_encoder_encode(
       input->encoder,
       input->event,
-      (char *)out_bytes,
+      out_bytes,
       out_capacity,
       out_len);
 }
@@ -1724,7 +1747,7 @@ int32_t mux_ghostty_mouse_encoder_new(
     return (int32_t)result;
   }
   bool track_last_cell = true;
-  ghostty_mouse_encoder_setopt(
+  ghostty_mouse_encoder_set(
       input->encoder,
       GHOSTTY_MOUSE_ENCODER_OPT_TRACK_LAST_CELL,
       &track_last_cell);
@@ -1766,7 +1789,7 @@ int32_t mux_ghostty_mouse_encoder_encode(
       (out_capacity > 0 && out_bytes == NULL)) {
     return (int32_t)GHOSTTY_INVALID_VALUE;
   }
-  ghostty_mouse_encoder_setopt_from_terminal(
+  ghostty_mouse_encoder_set_from_terminal(
       input->encoder, (GhosttyTerminal)raw_terminal);
   GhosttyMouseEncoderSize size = {
       .size = sizeof(GhosttyMouseEncoderSize),
@@ -1779,9 +1802,9 @@ int32_t mux_ghostty_mouse_encoder_encode(
       .padding_right = padding_right,
       .padding_left = padding_left,
   };
-  ghostty_mouse_encoder_setopt(
+  ghostty_mouse_encoder_set(
       input->encoder, GHOSTTY_MOUSE_ENCODER_OPT_SIZE, &size);
-  ghostty_mouse_encoder_setopt(
+  ghostty_mouse_encoder_set(
       input->encoder,
       GHOSTTY_MOUSE_ENCODER_OPT_ANY_BUTTON_PRESSED,
       &any_button_pressed);
@@ -1797,7 +1820,7 @@ int32_t mux_ghostty_mouse_encoder_encode(
   return (int32_t)ghostty_mouse_encoder_encode(
       input->encoder,
       input->event,
-      (char *)out_bytes,
+      out_bytes,
       out_capacity,
       out_len);
 }
@@ -1908,7 +1931,7 @@ int32_t mux_ghostty_renderer_frame(
   if (renderer->held &&
       now - renderer->held_since_ms >= MUX_GHOSTTY_HOLD_LIMIT_MS) {
     GhosttyTerminalModeConfig mode = {
-        .mode = GHOSTTY_MODE_SYNC_OUTPUT,
+        .mode = GHOSTTY_MODE_SYNCHRONIZED_OUTPUT,
         .value = false,
     };
     (void)ghostty_terminal_set(terminal, GHOSTTY_TERMINAL_OPT_MODE, &mode);
@@ -2017,7 +2040,7 @@ int32_t mux_ghostty_renderer_frame(
   frame.cursor_visible = cursor_visible ? 1 : 0;
   frame.cursor_blinking = cursor_blinking ? 1 : 0;
   if (cursor_in_viewport) {
-    GhosttyRenderStateCursorVisualStyle cursor_style;
+    GhosttyCursorStyle cursor_style;
     result = ghostty_render_state_get(
         renderer->state, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X,
         &frame.cursor_x);
@@ -2099,7 +2122,7 @@ int32_t mux_ghostty_renderer_frame(
       mux_ghostty_render_cell_t *out_cell =
           &frame.cells[(size_t)y * frame.cols + x];
       GhosttyCell raw_cell = 0;
-      GhosttyStyle style = GHOSTTY_INIT_SIZED(GhosttyStyle);
+      GhosttyStyle style = {0};
       result = ghostty_render_state_row_cells_get(
           renderer->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
           &raw_cell);
@@ -2115,7 +2138,7 @@ int32_t mux_ghostty_renderer_frame(
           renderer->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
           &foreground);
       if (color_result != GHOSTTY_SUCCESS &&
-          color_result != GHOSTTY_INVALID_VALUE) {
+          color_result != GHOSTTY_NO_VALUE) {
         result = color_result;
         goto error;
       }
@@ -2123,16 +2146,16 @@ int32_t mux_ghostty_renderer_frame(
           renderer->cells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
           &background);
       if (color_result != GHOSTTY_SUCCESS &&
-          color_result != GHOSTTY_INVALID_VALUE) {
+          color_result != GHOSTTY_NO_VALUE) {
         result = color_result;
         goto error;
       }
-      if (style.inverse) {
+      if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) {
         GhosttyColorRgb swap = foreground;
         foreground = background;
         background = swap;
       }
-      if (style.invisible) {
+      if (style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) {
         foreground = background;
       }
       out_cell->foreground = to_mux_rgb(foreground);
@@ -2140,15 +2163,15 @@ int32_t mux_ghostty_renderer_frame(
       out_cell->underline_color = to_mux_rgb(resolve_style_color(
           style.underline_color, &colors, foreground));
 
-      if (style.bold) out_cell->flags |= MUX_GHOSTTY_CELL_BOLD;
-      if (style.italic) out_cell->flags |= MUX_GHOSTTY_CELL_ITALIC;
-      if (style.faint) out_cell->flags |= MUX_GHOSTTY_CELL_FAINT;
-      if (style.blink) out_cell->flags |= MUX_GHOSTTY_CELL_BLINK;
-      if (style.inverse) out_cell->flags |= MUX_GHOSTTY_CELL_INVERSE;
-      if (style.invisible) out_cell->flags |= MUX_GHOSTTY_CELL_INVISIBLE;
-      if (style.strikethrough) out_cell->flags |= MUX_GHOSTTY_CELL_STRIKETHROUGH;
-      if (style.overline) out_cell->flags |= MUX_GHOSTTY_CELL_OVERLINE;
-      out_cell->underline = (uint8_t)style.underline;
+      if (style.flags & GHOSTTY_STYLE_FLAG_BOLD) out_cell->flags |= MUX_GHOSTTY_CELL_BOLD;
+      if (style.flags & GHOSTTY_STYLE_FLAG_ITALIC) out_cell->flags |= MUX_GHOSTTY_CELL_ITALIC;
+      if (style.flags & GHOSTTY_STYLE_FLAG_FAINT) out_cell->flags |= MUX_GHOSTTY_CELL_FAINT;
+      if (style.flags & GHOSTTY_STYLE_FLAG_BLINK) out_cell->flags |= MUX_GHOSTTY_CELL_BLINK;
+      if (style.flags & GHOSTTY_STYLE_FLAG_INVERSE) out_cell->flags |= MUX_GHOSTTY_CELL_INVERSE;
+      if (style.flags & GHOSTTY_STYLE_FLAG_INVISIBLE) out_cell->flags |= MUX_GHOSTTY_CELL_INVISIBLE;
+      if (style.flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) out_cell->flags |= MUX_GHOSTTY_CELL_STRIKETHROUGH;
+      if (style.flags & GHOSTTY_STYLE_FLAG_OVERLINE) out_cell->flags |= MUX_GHOSTTY_CELL_OVERLINE;
+      out_cell->underline = (uint8_t)GHOSTTY_STYLE_UNDERLINE(style);
 
       GhosttyCellWide width = GHOSTTY_CELL_WIDE_NARROW;
       GhosttyCellSemanticContent semantic = GHOSTTY_CELL_SEMANTIC_OUTPUT;
@@ -2204,7 +2227,7 @@ int32_t mux_ghostty_renderer_frame(
             .tag = GHOSTTY_POINT_TAG_VIEWPORT,
             .value = {.coordinate = {.x = x, .y = y}},
         };
-        GhosttyGridRef ref = GHOSTTY_INIT_SIZED(GhosttyGridRef);
+        GhosttyGridRef ref = {0};
         result = ghostty_terminal_grid_ref(terminal, point, &ref);
         if (result != GHOSTTY_SUCCESS) goto error;
 
@@ -2243,7 +2266,7 @@ int32_t mux_ghostty_renderer_frame(
 
     bool clean_row = false;
     result = ghostty_render_state_row_set(
-        renderer->rows, GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY, &clean_row);
+        renderer->rows, GHOSTTY_RENDER_STATE_ROW_OPT_DIRTY, &clean_row);
     if (result != GHOSTTY_SUCCESS) goto error;
     y++;
   }
@@ -2256,7 +2279,7 @@ int32_t mux_ghostty_renderer_frame(
 
   GhosttyRenderStateDirty clean = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
   result = ghostty_render_state_set(
-      renderer->state, GHOSTTY_RENDER_STATE_OPTION_DIRTY, &clean);
+      renderer->state, GHOSTTY_RENDER_STATE_OPT_DIRTY, &clean);
   if (result != GHOSTTY_SUCCESS) goto error;
   renderer->has_last_colors = true;
   renderer->last_background = colors.background;
@@ -2314,8 +2337,7 @@ int32_t mux_ghostty_renderer_images(
     }
     mux_ghostty_image_placement_t *placement = &renderer->placements[len];
     memset(placement, 0, sizeof(*placement));
-    GhosttyRenderStateImageLayer layer =
-        GHOSTTY_RENDER_STATE_IMAGE_LAYER_ABOVE_TEXT;
+    GhosttyImageLayer layer = GHOSTTY_IMAGE_LAYER_ABOVE_TEXT;
     const GhosttyRenderStateImageData keys[] = {
         GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID,
         GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION,
@@ -2392,21 +2414,20 @@ int32_t mux_ghostty_terminal_image_pixels(
     return (int32_t)GHOSTTY_NO_VALUE;
   }
   GhosttyKittyImageFormat format = GHOSTTY_KITTY_IMAGE_FORMAT_RGBA;
+  GhosttyString pixels = {0};
   const GhosttyKittyGraphicsImageData keys[] = {
-      GHOSTTY_KITTY_IMAGE_DATA_GENERATION,
-      GHOSTTY_KITTY_IMAGE_DATA_WIDTH,
-      GHOSTTY_KITTY_IMAGE_DATA_HEIGHT,
-      GHOSTTY_KITTY_IMAGE_DATA_FORMAT,
-      GHOSTTY_KITTY_IMAGE_DATA_DATA_LEN,
-      GHOSTTY_KITTY_IMAGE_DATA_DATA_PTR,
+      GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION,
+      GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH,
+      GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT,
+      GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT,
+      GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
   };
   void *values[] = {
       &out_pixels->generation,
       &out_pixels->width,
       &out_pixels->height,
       &format,
-      &out_pixels->len,
-      (void *)&out_pixels->data,
+      &pixels,
   };
   result = ghostty_kitty_graphics_image_get_multi(
       image, sizeof(keys) / sizeof(keys[0]), keys, values, NULL);
@@ -2414,6 +2435,8 @@ int32_t mux_ghostty_terminal_image_pixels(
     memset(out_pixels, 0, sizeof(*out_pixels));
     return (int32_t)result;
   }
+  out_pixels->data = pixels.ptr;
+  out_pixels->len = pixels.len;
   out_pixels->format = (uint8_t)format;
   return (int32_t)GHOSTTY_SUCCESS;
 }

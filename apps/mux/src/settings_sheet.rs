@@ -68,6 +68,7 @@ impl MuxApp {
             token_configured,
             tailscale_host,
         });
+        self.backend.send(CommandMessage::DiscoverHosts);
         self.reload_settings(window, cx);
         self.recheck_missing_agents(window, cx);
         self.mode = InputMode::Normal;
@@ -107,6 +108,11 @@ impl MuxApp {
     }
 
     fn settings_rows(&self) -> Vec<SettingsRow> {
+        let meta = self
+            .settings_sheet
+            .as_ref()
+            .and_then(|sheet| sheet.server_meta.as_ref());
+        let show_token_rows = self.settings.server.mobile_pwa_requires_token(meta);
         let mut rows = Vec::with_capacity(self.profiles.len() + 5);
         for index in 0..self.profiles.len() {
             rows.push(SettingsRow::Agent(index));
@@ -114,8 +120,10 @@ impl MuxApp {
         rows.push(SettingsRow::ServerEnabled);
         rows.push(SettingsRow::WebEnabled);
         rows.push(SettingsRow::CopyPwaUrl);
-        rows.push(SettingsRow::CopyToken);
-        rows.push(SettingsRow::RotateToken);
+        if show_token_rows {
+            rows.push(SettingsRow::CopyToken);
+            rows.push(SettingsRow::RotateToken);
+        }
         rows
     }
 
@@ -234,13 +242,14 @@ impl MuxApp {
         self.settings.server.enabled = !self.settings.server.enabled;
         let notice = if self.settings.server.enabled {
             format!(
-                "tailnet server enabled (:{} / web :{}) · restart daemon to apply",
+                "tailnet server enabled (:{} / web :{})",
                 self.settings.server.tcp_port, self.settings.server.web_port
             )
         } else {
-            "tailnet server disabled · restart daemon to stop listening".to_owned()
+            "tailnet server disabled".to_owned()
         };
         if self.persist_settings_for_sheet(Some(notice.clone())) {
+            self.apply_server_listeners_live(cx);
             self.say_in_strip(notice, false, cx);
         }
     }
@@ -255,16 +264,53 @@ impl MuxApp {
         }
         self.settings.server.web_enabled = !self.settings.server.web_enabled;
         let notice = if self.settings.server.web_enabled {
-            format!(
-                "mobile pwa gateway enabled (:{}) · restart daemon to apply",
-                self.settings.server.web_port
-            )
+            format!("mobile pwa enabled (:{})", self.settings.server.web_port)
         } else {
-            "mobile pwa gateway disabled · restart daemon to apply".to_owned()
+            "mobile pwa disabled".to_owned()
         };
         if self.persist_settings_for_sheet(Some(notice.clone())) {
+            self.apply_server_listeners_live(cx);
             self.say_in_strip(notice, false, cx);
         }
+    }
+
+    /// Push updated TCP/Web listener config to the running local daemon live
+    /// via `<state_dir>/server-listeners.json` + `SIGHUP`, then refresh the
+    /// Settings sheet snapshot so status updates without restarting shells.
+    fn apply_server_listeners_live(&mut self, cx: &mut Context<Self>) {
+        let Some(state_dir) = self.state_dir.as_ref() else {
+            return;
+        };
+        let ts_ip = self
+            .host_catalog
+            .self_node
+            .as_ref()
+            .and_then(|node| node.ipv4.as_deref())
+            .and_then(|raw| raw.parse::<std::net::IpAddr>().ok())
+            .or_else(|| mux_hosts::local_tailscale_ipv4().map(std::net::IpAddr::V4));
+        let resolved = self.settings.server.resolve_listeners(ts_ip);
+        let desired = mux_daemon::DesiredListeners {
+            tcp_listen: resolved.tcp_listen,
+            web_listen: resolved.web_listen,
+            require_auth_token: resolved.require_auth_token,
+        };
+        if let Err(error) = mux_daemon::write_desired_listeners(state_dir, &desired) {
+            error!(%error, "write server-listeners.json");
+            return;
+        }
+        if let Some(meta) = self.live_server_metadata() {
+            signal_daemon_reload(meta.pid);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_sheet_server_snapshot();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn persist_settings_for_sheet(&mut self, success_notice: Option<String>) -> bool {
@@ -292,7 +338,7 @@ impl MuxApp {
         }
     }
 
-    fn refresh_sheet_server_snapshot(&mut self) {
+    pub(super) fn refresh_sheet_server_snapshot(&mut self) {
         let meta = self.live_server_metadata();
         let token_configured = self.server_token_configured();
         let tailscale_host = self.local_tailscale_host();
@@ -321,18 +367,30 @@ impl MuxApp {
         })
     }
 
-    /// Local Tailscale IPv4 or `MagicDNS` name cached in the background catalog.
+    /// Local short Tailscale `MagicDNS` name (e.g. `mac-personal`, preferred),
+    /// Tailscale host name, or IPv4 address, falling back immediately to local
+    /// tunnel interface inspection.
     pub(super) fn local_tailscale_host(&self) -> Option<String> {
-        self.host_catalog.self_node.as_ref().and_then(|node| {
-            node.ipv4.clone().or_else(|| {
+        self.host_catalog
+            .self_node
+            .as_ref()
+            .and_then(|node| {
                 let dns = node.dns_name.trim_end_matches('.');
-                (!dns.is_empty()).then(|| dns.to_owned())
+                let short = dns.split('.').next().unwrap_or(dns).trim();
+                if !short.is_empty() {
+                    return Some(short.to_owned());
+                }
+                let host = node.host_name.trim();
+                if !host.is_empty() && host.parse::<std::net::IpAddr>().is_err() {
+                    return Some(host.to_owned());
+                }
+                node.ipv4.clone()
             })
-        })
+            .or_else(|| mux_hosts::local_tailscale_ipv4().map(|ip| ip.to_string()))
     }
 
-    /// Copy `http://<host>:<web_port>/#token=<token>` to clipboard without
-    /// ever logging or echoing the token.
+    /// Copy `http://<host>:<web_port>` (or `/#token=<token>` only when token
+    /// auth is required) to clipboard.
     pub(super) fn copy_mobile_pwa_link(&mut self, cx: &mut Context<Self>) -> Result<String> {
         let state_dir = self
             .state_dir
@@ -341,26 +399,28 @@ impl MuxApp {
             .clone();
         let meta = self.live_server_metadata();
         let ts_host = self.local_tailscale_host();
-        if self
+        let needs_token = self
             .settings
             .server
-            .mobile_pwa_base_url(meta.as_ref(), ts_host.as_deref())
-            .is_none()
-        {
-            anyhow::bail!("enable tailnet server & mobile pwa in settings (⌘,) first");
-        }
-        let token = mux_daemon::load_or_create_auth_token(&state_dir, None)
-            .context("read or create server-token")?;
+            .mobile_pwa_requires_token(meta.as_ref());
+        let token = if needs_token {
+            Some(
+                mux_daemon::load_or_create_auth_token(&state_dir, None)
+                    .context("read or create server-token")?,
+            )
+        } else {
+            None
+        };
         let (full_url, display_url) = self.settings.server.mobile_pwa_handoff_url(
             meta.as_ref(),
             ts_host.as_deref(),
-            &token,
+            token.as_deref(),
         )?;
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(full_url));
         let notice = if meta.as_ref().and_then(|m| m.web_listen).is_some() {
             format!("copied mobile pwa link ({display_url})")
         } else {
-            format!("copied mobile pwa link ({display_url}) · restart daemon to listen")
+            format!("copied mobile pwa link ({display_url}) · applying…")
         };
         self.say_in_strip(notice.clone(), false, cx);
         Ok(notice)
@@ -562,14 +622,32 @@ impl MuxApp {
         let server = &self.settings.server;
         let live_tcp = sheet.server_meta.as_ref().and_then(|meta| meta.tcp_listen);
         let live_web = sheet.server_meta.as_ref().and_then(|meta| meta.web_listen);
+        let display_endpoint = |addr: std::net::SocketAddr| -> String {
+            if mux_hosts::is_tailscale_ip(addr.ip())
+                && let Some(host) = sheet
+                    .tailscale_host
+                    .as_deref()
+                    .filter(|h| !h.is_empty() && h.parse::<std::net::IpAddr>().is_err())
+            {
+                format!("{host}:{}", addr.port())
+            } else {
+                addr.to_string()
+            }
+        };
 
         let (share_detail, share_detail_tone) = match (server.enabled, live_tcp) {
-            (true, Some(addr)) => (format!("listening {addr}"), SAGE),
+            (true, Some(addr)) => (format!("listening {}", display_endpoint(addr)), SAGE),
             (true, None) => (
                 format!("restart daemon to listen on :{}", server.tcp_port),
                 SIGNAL,
             ),
-            (false, Some(addr)) => (format!("still listening {addr} · restart to stop"), SIGNAL),
+            (false, Some(addr)) => (
+                format!(
+                    "still listening {} · restart to stop",
+                    display_endpoint(addr)
+                ),
+                SIGNAL,
+            ),
             (false, None) => (
                 format!("share this Mac on Tailnet (:{})", server.tcp_port),
                 FAINT_TEXT,
@@ -577,12 +655,18 @@ impl MuxApp {
         };
 
         let (web_detail, web_detail_tone) = match (server.enabled, server.web_enabled, live_web) {
-            (_, true, Some(addr)) => (format!("listening {addr}"), SAGE),
+            (_, true, Some(addr)) => (format!("listening {}", display_endpoint(addr)), SAGE),
             (true, true, None) => (
                 format!("restart daemon for mobile pwa :{}", server.web_port),
                 SIGNAL,
             ),
-            (_, false, Some(addr)) => (format!("still listening {addr} · restart to stop"), SIGNAL),
+            (_, false, Some(addr)) => (
+                format!(
+                    "still listening {} · restart to stop",
+                    display_endpoint(addr)
+                ),
+                SIGNAL,
+            ),
             _ => (
                 format!("android & web gateway (:{})", server.web_port),
                 FAINT_TEXT,
@@ -591,9 +675,25 @@ impl MuxApp {
 
         let pwa_preview =
             server.mobile_pwa_base_url(sheet.server_meta.as_ref(), sheet.tailscale_host.as_deref());
+        let show_token_rows = server.mobile_pwa_requires_token(sheet.server_meta.as_ref());
         let (pwa_detail, pwa_detail_tone) = pwa_preview.map_or_else(
-            || ("enable server & mobile pwa first".to_owned(), FAINT_TEXT),
-            |base| (format!("{base}/#token=•••"), MUTED_TEXT),
+            || {
+                if server.enabled && server.web_enabled && server.listen_tailscale {
+                    (
+                        "tailscale not detected — connect tailscale".to_owned(),
+                        SIGNAL,
+                    )
+                } else {
+                    ("enable server & mobile pwa first".to_owned(), FAINT_TEXT)
+                }
+            },
+            |base| {
+                if show_token_rows {
+                    (format!("{base}/#token=•••"), MUTED_TEXT)
+                } else {
+                    (base, MUTED_TEXT)
+                }
+            },
         );
 
         let token_detail = if sheet.token_configured {
@@ -602,7 +702,7 @@ impl MuxApp {
             "creates private 0600 server-token on copy".to_owned()
         };
 
-        v_flex()
+        let mut rows = v_flex()
             .gap(px(2.0))
             .child(Self::settings_action_line(
                 "settings-server-enabled",
@@ -647,40 +747,44 @@ impl MuxApp {
                 },
                 sheet.selected == offset + 2,
                 cx,
-            ))
-            .child(Self::settings_action_line(
-                "settings-server-copy-token",
-                offset + 3,
-                SettingsRow::CopyToken,
-                "auth token",
-                token_detail,
-                FAINT_TEXT,
-                "copy",
-                if sheet.selected == offset + 3 {
-                    SIGNAL
-                } else {
-                    MUTED_TEXT
-                },
-                sheet.selected == offset + 3,
-                cx,
-            ))
-            .child(Self::settings_action_line(
-                "settings-server-rotate-token",
-                offset + 4,
-                SettingsRow::RotateToken,
-                "rotate token",
-                "generate a fresh 256-bit bearer token".to_owned(),
-                FAINT_TEXT,
-                "rotate",
-                if sheet.selected == offset + 4 {
-                    SIGNAL
-                } else {
-                    MUTED_TEXT
-                },
-                sheet.selected == offset + 4,
-                cx,
-            ))
-            .into_any_element()
+            ));
+
+        if show_token_rows {
+            rows = rows
+                .child(Self::settings_action_line(
+                    "settings-server-copy-token",
+                    offset + 3,
+                    SettingsRow::CopyToken,
+                    "auth token",
+                    token_detail,
+                    FAINT_TEXT,
+                    "copy",
+                    if sheet.selected == offset + 3 {
+                        SIGNAL
+                    } else {
+                        MUTED_TEXT
+                    },
+                    sheet.selected == offset + 3,
+                    cx,
+                ))
+                .child(Self::settings_action_line(
+                    "settings-server-rotate-token",
+                    offset + 4,
+                    SettingsRow::RotateToken,
+                    "rotate token",
+                    "generate a fresh 256-bit bearer token".to_owned(),
+                    FAINT_TEXT,
+                    "rotate",
+                    if sheet.selected == offset + 4 {
+                        SIGNAL
+                    } else {
+                        MUTED_TEXT
+                    },
+                    sheet.selected == offset + 4,
+                    cx,
+                ));
+        }
+        rows.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -882,6 +986,16 @@ fn daemon_pid_is_alive(pid: u32) -> bool {
         .arg(pid.to_string())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+fn signal_daemon_reload(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = Command::new("/bin/kill")
+        .arg("-HUP")
+        .arg(pid.to_string())
+        .status();
 }
 
 fn server_section_badge(

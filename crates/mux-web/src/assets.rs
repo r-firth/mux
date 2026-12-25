@@ -33,6 +33,45 @@ pub fn lookup(path: &str) -> Option<StaticAsset> {
             cache_control: "no-cache",
             bytes: include_bytes!("../assets/terminal.js"),
         }),
+        "/ghostty_vt.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            cache_control: "no-cache",
+            bytes: include_bytes!("../assets/ghostty_vt.js"),
+        }),
+        "/ghostty-vt.wasm" => Some(StaticAsset {
+            content_type: "application/wasm",
+            cache_control: "no-cache",
+            bytes: include_bytes!("../assets/ghostty-vt.wasm"),
+        }),
+        "/ground.js" => Some(StaticAsset {
+            content_type: "application/javascript; charset=utf-8",
+            cache_control: "no-cache",
+            bytes: include_bytes!("../assets/ground.js"),
+        }),
+        "/blue-noise-64.bin" => Some(StaticAsset {
+            content_type: "application/octet-stream",
+            cache_control: "public, max-age=604800, immutable",
+            bytes: include_bytes!("../../../apps/mux/assets/blue-noise-64.bin"),
+        }),
+        "/glow.png" => Some(StaticAsset {
+            content_type: "image/png",
+            cache_control: "public, max-age=604800, immutable",
+            bytes: include_bytes!("../../../apps/mux/assets/glow.png"),
+        }),
+        "/fonts/JetBrainsMono-Regular.ttf" => Some(StaticAsset {
+            content_type: "font/ttf",
+            cache_control: "public, max-age=604800, immutable",
+            bytes: include_bytes!(
+                "../../../apps/mux/assets/fonts/JetBrainsMonoNerdFontMono-Regular.ttf"
+            ),
+        }),
+        "/fonts/JetBrainsMono-Bold.ttf" => Some(StaticAsset {
+            content_type: "font/ttf",
+            cache_control: "public, max-age=604800, immutable",
+            bytes: include_bytes!(
+                "../../../apps/mux/assets/fonts/JetBrainsMonoNerdFontMono-Bold.ttf"
+            ),
+        }),
         "/sw.js" => Some(StaticAsset {
             content_type: "application/javascript; charset=utf-8",
             cache_control: "no-cache",
@@ -69,6 +108,13 @@ pub const ALL_PATHS: &[&str] = &[
     "/styles.css",
     "/app.js",
     "/terminal.js",
+    "/ghostty_vt.js",
+    "/ghostty-vt.wasm",
+    "/ground.js",
+    "/blue-noise-64.bin",
+    "/glow.png",
+    "/fonts/JetBrainsMono-Regular.ttf",
+    "/fonts/JetBrainsMono-Bold.ttf",
     "/sw.js",
     "/manifest.webmanifest",
     "/icon.svg",
@@ -99,6 +145,8 @@ mod tests {
             "/styles.css",
             "/app.js",
             "/terminal.js",
+            "/ghostty_vt.js",
+            "/ground.js",
             "/sw.js",
             "/manifest.webmanifest",
         ] {

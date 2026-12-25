@@ -1709,6 +1709,7 @@ impl MuxApp {
             }
             UserEvent::HostCatalogUpdated(catalog) => {
                 self.host_catalog = catalog;
+                self.refresh_sheet_server_snapshot();
                 Ok(())
             }
             UserEvent::HostChanged(state) => {

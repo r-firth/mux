@@ -590,6 +590,7 @@ async fn probe_native_target(target: &TransportTarget, timeout: Duration) -> Hos
         rtt_ms,
         sessions,
         waiting_agents,
+        host_id: host_info.host_id,
         hostname: host_info.hostname,
         os: host_info.os,
         arch: host_info.arch,

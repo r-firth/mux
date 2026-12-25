@@ -42,10 +42,11 @@ pub enum AgentKind {
     Aider,
     Goose,
     Droid,
+    Agy,
 }
 
 impl AgentKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Claude,
         Self::Codex,
         Self::Copilot,
@@ -56,10 +57,11 @@ impl AgentKind {
         Self::Aider,
         Self::Goose,
         Self::Droid,
+        Self::Agy,
     ];
 
     /// The agents Mux installs hooks into.
-    pub const HOOKED: [Self; 3] = [Self::Claude, Self::Codex, Self::Copilot];
+    pub const HOOKED: [Self; 4] = [Self::Claude, Self::Codex, Self::Copilot, Self::Agy];
 
     /// The name for people.
     #[must_use]
@@ -75,6 +77,7 @@ impl AgentKind {
             Self::Aider => "Aider",
             Self::Goose => "Goose",
             Self::Droid => "Droid",
+            Self::Agy => "Antigravity",
         }
     }
 
@@ -92,6 +95,7 @@ impl AgentKind {
             Self::Aider => "aider",
             Self::Goose => "goose",
             Self::Droid => "droid",
+            Self::Agy => "agy",
         }
     }
 
@@ -117,6 +121,7 @@ impl AgentKind {
             Self::Aider => &["aider", "aider-chat"],
             Self::Goose => &["goose"],
             Self::Droid => &["droid"],
+            Self::Agy => &["antigravity-cli", "antigravity", "agy"],
         }
     }
 
@@ -200,6 +205,7 @@ impl AgentKind {
             Self::Claude => Some(format!("claude --resume {agent_session}")),
             Self::Codex => Some(format!("codex resume {agent_session}")),
             Self::Copilot => Some(format!("copilot --resume {agent_session}")),
+            Self::Agy => Some(format!("agy --resume {agent_session}")),
             _ => None,
         }
     }

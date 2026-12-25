@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use directories::BaseDirs;
 use mux_terminal::Rgb;
 
-pub const GHOSTTY_REVISION: &str = "ce787fc18a7782e81585beb63f0d905ccaf69284";
+pub const GHOSTTY_REVISION: &str = "vt-1.0.2";
 
 /// The colour subset of Ghostty configuration that affects VT rendering.
 /// Unset values leave libghostty's current colour state untouched.

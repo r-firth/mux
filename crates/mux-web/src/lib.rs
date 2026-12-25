@@ -29,8 +29,8 @@ use tracing::{debug, warn};
 use crate::api::{
     API_VERSION, ActionResponse, ApproveRequest, AttachedPane, CreateSessionRequest,
     FleetEventKind, FleetResponse, HealthResponse, HostInfoResponse, HostsResponse,
-    ListeningPortView, PaneTextResponse, PortsResponse, PromptRequest, SessionSummary,
-    SessionsResponse, WorkspaceActionKind, WsClientMessage, WsServerMessage,
+    ListeningPortView, PaneReplayResponse, PaneTextResponse, PortsResponse, PromptRequest,
+    SessionSummary, SessionsResponse, WorkspaceActionKind, WsClientMessage, WsServerMessage,
 };
 use crate::crypto::{base64_decode, base64_encode, constant_time_eq};
 use crate::http::{HttpError, HttpMethod, HttpRequest, HttpResponse, read_http_request};
@@ -90,6 +90,11 @@ pub trait WebBackend: Send + Sync + 'static {
         cols: u16,
         rows: u16,
     ) -> BoxFuture<'_, Result<(), BackendError>>;
+    /// Called when a mobile WebSocket stops viewing or disconnects from a pane
+    /// it previously resized, so the daemon can restore the desktop PTY size.
+    fn detach_pane(&self, _pane_id: &str) -> BoxFuture<'_, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
     fn workspace_action(
         &self,
         session_id: &str,
@@ -111,6 +116,27 @@ pub trait WebBackend: Send + Sync + 'static {
         pane_id: &str,
         lines: u32,
     ) -> BoxFuture<'_, Result<PaneTextResponse, BackendError>>;
+    /// Snapshot a pane's raw VT replay bytes and current dimensions without
+    /// attaching or resizing it (used for live Ghostty Fleet Wall previews).
+    fn pane_replay(
+        &self,
+        pane_id: &str,
+    ) -> BoxFuture<'_, Result<PaneReplayResponse, BackendError>> {
+        let pane_id = pane_id.to_owned();
+        Box::pin(async move {
+            let (_, panes) = self.attach_pane(&pane_id).await?;
+            let attached = panes
+                .into_iter()
+                .find(|p| p.pane.id == pane_id)
+                .ok_or_else(|| BackendError::NotFound(format!("pane not found: {pane_id}")))?;
+            Ok(PaneReplayResponse {
+                pane_id: attached.pane.id,
+                cols: attached.pane.cols,
+                rows: attached.pane.rows,
+                replay_b64: attached.replay_b64,
+            })
+        })
+    }
     fn list_ports(&self) -> BoxFuture<'_, Result<Vec<ListeningPortView>, BackendError>>;
     fn list_hosts(&self) -> BoxFuture<'_, Result<HostsResponse, BackendError>>;
     fn subscribe(&self) -> broadcast::Receiver<BackendEvent>;
@@ -445,6 +471,14 @@ async fn route_dynamic_api_request(req: &HttpRequest, state: &ServerState) -> Ht
                 Err(err) => backend_error_response(&err),
             }
         }
+        (HttpMethod::Get | HttpMethod::Head, ["api", "v1", "panes", pane_id, "replay"])
+            if !pane_id.is_empty() =>
+        {
+            match state.backend.pane_replay(pane_id).await {
+                Ok(resp) => HttpResponse::ok_json(&resp),
+                Err(err) => backend_error_response(&err),
+            }
+        }
         _ => HttpResponse::error_json(404, "Not Found", "not_found", "API route not found"),
     }
 }
@@ -513,6 +547,7 @@ struct WsSessionState {
     authenticated: bool,
     subscribed_fleet: bool,
     attached_panes: HashSet<String>,
+    resized_panes: HashSet<String>,
 }
 
 async fn run_websocket_session<S>(
@@ -540,6 +575,7 @@ where
         authenticated,
         subscribed_fleet: false,
         attached_panes: HashSet::new(),
+        resized_panes: HashSet::new(),
     };
 
     if session.authenticated
@@ -549,24 +585,35 @@ where
             .await?;
     }
 
-    loop {
+    let loop_result: Result<(), WsError> = loop {
         tokio::select! {
             incoming = ws.read_message() => {
-                let Some(msg) = incoming? else {
-                    break;
-                };
-                if handle_ws_frame(ws, state, msg, &mut session).await? {
-                    break;
+                match incoming {
+                    Ok(Some(msg)) => {
+                        match handle_ws_frame(ws, state, msg, &mut session).await {
+                            Ok(true) => break Ok(()),
+                            Ok(false) => {}
+                            Err(err) => break Err(err),
+                        }
+                    }
+                    Ok(None) => break Ok(()),
+                    Err(err) => break Err(err),
                 }
             }
             ev = events.recv() => {
-                if handle_backend_event(ws, state, ev, &session).await? {
-                    break;
+                match handle_backend_event(ws, state, ev, &session).await {
+                    Ok(true) => break Ok(()),
+                    Ok(false) => {}
+                    Err(err) => break Err(err),
                 }
             }
         }
+    };
+
+    for pane_id in session.resized_panes.drain() {
+        let _ = state.backend.detach_pane(&pane_id).await;
     }
-    Ok(())
+    loop_result
 }
 
 async fn handle_ws_frame<S>(
@@ -744,11 +791,28 @@ where
     match msg {
         WsClientMessage::AttachSession { session_id } => {
             let res = state.backend.attach_session(&session_id).await;
-            send_attached_result(ws, res, session).await
+            send_attached_result(ws, state, res, session).await
         }
         WsClientMessage::AttachPane { pane_id } => {
             let res = state.backend.attach_pane(&pane_id).await;
-            send_attached_result(ws, res, session).await
+            send_attached_result(ws, state, res, session).await
+        }
+        WsClientMessage::DetachPane { pane_id } => {
+            let to_detach: Vec<String> = if let Some(id) = pane_id {
+                session.attached_panes.remove(&id);
+                if session.resized_panes.remove(&id) {
+                    vec![id]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                session.attached_panes.clear();
+                session.resized_panes.drain().collect()
+            };
+            for id in to_detach {
+                let _ = state.backend.detach_pane(&id).await;
+            }
+            Ok(())
         }
         WsClientMessage::Input { pane_id, data_b64 } => {
             handle_ws_input(ws, state, &pane_id, &data_b64).await
@@ -758,8 +822,13 @@ where
             cols,
             rows,
         } => {
-            if let Err(err) = state.backend.resize_pane(&pane_id, cols, rows).await {
-                send_ws_backend_error(ws, &err).await?;
+            match state.backend.resize_pane(&pane_id, cols, rows).await {
+                Ok(()) => {
+                    session.resized_panes.insert(pane_id);
+                }
+                Err(err) => {
+                    send_ws_backend_error(ws, &err).await?;
+                }
             }
             Ok(())
         }
@@ -782,6 +851,7 @@ where
 
 async fn send_attached_result<S>(
     ws: &mut WsStream<S>,
+    state: &ServerState,
     res: Result<(SessionSummary, Vec<AttachedPane>), BackendError>,
     session: &mut WsSessionState,
 ) -> Result<(), WsError>
@@ -790,10 +860,18 @@ where
 {
     match res {
         Ok((sess, panes)) => {
-            session.attached_panes.clear();
-            for p in &panes {
-                session.attached_panes.insert(p.pane.id.clone());
+            let next_ids: HashSet<String> = panes.iter().map(|p| p.pane.id.clone()).collect();
+            let detached: Vec<String> = session
+                .resized_panes
+                .iter()
+                .filter(|id| !next_ids.contains(*id))
+                .cloned()
+                .collect();
+            for id in detached {
+                session.resized_panes.remove(&id);
+                let _ = state.backend.detach_pane(&id).await;
             }
+            session.attached_panes = next_ids;
             ws.send_json(&WsServerMessage::Attached {
                 session: sess,
                 panes,
@@ -917,5 +995,19 @@ mod tests {
             auth_token: None,
         };
         assert!(format!("{open_cfg:?}").contains("None"));
+    }
+
+    #[tokio::test]
+    async fn pane_replay_returns_dimensions_and_base64_vt_bytes() {
+        let backend = crate::mock::MockBackend::new();
+        let replay = backend.pane_replay("pane-1").await.expect("pane replay");
+        assert_eq!(replay.pane_id, "pane-1");
+        assert!(replay.cols >= 20);
+        assert!(replay.rows >= 6);
+        let decoded = base64_decode(&replay.replay_b64).expect("valid base64");
+        assert!(!decoded.is_empty());
+
+        let missing = backend.pane_replay("pane-does-not-exist").await;
+        assert!(matches!(missing, Err(BackendError::NotFound(_))));
     }
 }

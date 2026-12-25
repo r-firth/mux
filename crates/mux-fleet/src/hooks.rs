@@ -37,14 +37,23 @@ pub fn parse(kind: AgentKind, event: Option<&str>, input: &str, at_ms: u64) -> O
                 _ => ReportEvent::Working { activity: None },
             }
         }
+        "preinvocation" => match text(&input, &["lastUserInput", "prompt"]) {
+            Some(prompt) => ReportEvent::Prompted { prompt },
+            None => ReportEvent::Working { activity: None },
+        },
+        "postinvocation" => ReportEvent::Working { activity: None },
         "pretooluse" => {
-            let tool = text(&input, &["tool_name", "toolName"]).unwrap_or_default();
+            let tool = text(&input, &["tool_name", "toolName"])
+                .or_else(|| input.get("toolCall").and_then(|c| text(c, &["name"])))
+                .unwrap_or_default();
             let arguments = tool_arguments(&input);
             match canonical(&tool).as_str() {
-                "askuserquestion" | "askuser" | "requestuserinput" => ReportEvent::Blocked {
-                    need: Need::Question,
-                    message: question(&arguments),
-                },
+                "askuserquestion" | "askuser" | "requestuserinput" | "askquestion" => {
+                    ReportEvent::Blocked {
+                        need: Need::Question,
+                        message: question(&arguments),
+                    }
+                }
                 "exitplanmode" => ReportEvent::Blocked {
                     need: Need::Question,
                     message: Some("Plan ready for review".to_owned()),
@@ -54,7 +63,21 @@ pub fn parse(kind: AgentKind, event: Option<&str>, input: &str, at_ms: u64) -> O
                 },
             }
         }
-        "posttooluse" | "posttoolusefailure" => ReportEvent::Working { activity: None },
+        "posttooluse" | "posttoolusefailure" => {
+            let activity = input
+                .get("toolCall")
+                .and_then(|call| text(call, &["name"]))
+                .map(|tool| {
+                    let args = input
+                        .get("toolCall")
+                        .and_then(|call| call.get("args"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    describe_tool(&tool, &args)
+                })
+                .filter(|desc| !desc.is_empty());
+            ReportEvent::Working { activity }
+        }
         "permissionrequest" => {
             let tool = text(&input, &["tool_name", "toolName"]).unwrap_or_default();
             ReportEvent::Blocked {
@@ -84,11 +107,19 @@ pub fn parse(kind: AgentKind, event: Option<&str>, input: &str, at_ms: u64) -> O
             message: text(&input, &["message"]),
         },
         "stop" | "agentstop" => {
-            let waiting = input
+            let err_text = text(&input, &["error"]);
+            let term_reason = text(&input, &["terminationReason"]);
+            let bg_tasks = input
                 .get("background_tasks")
                 .and_then(Value::as_array)
                 .is_some_and(|tasks| !tasks.is_empty());
-            if waiting {
+            let agy_busy = input
+                .get("fullyIdle")
+                .and_then(Value::as_bool)
+                .is_some_and(|idle| !idle);
+            if term_reason.as_deref() == Some("ERROR") || err_text.is_some() {
+                ReportEvent::Failed { message: err_text }
+            } else if bg_tasks || agy_busy {
                 ReportEvent::Working {
                     activity: Some("Waiting on background tasks".to_owned()),
                 }
@@ -119,7 +150,7 @@ pub fn parse(kind: AgentKind, event: Option<&str>, input: &str, at_ms: u64) -> O
     Some(AgentReport {
         kind,
         event,
-        agent_session: text(&input, &["session_id", "sessionId"]),
+        agent_session: text(&input, &["session_id", "sessionId", "conversationId"]),
         transcript: text(&input, &["transcript_path", "transcriptPath"]).map(PathBuf::from),
         cwd: text(&input, &["cwd"])
             .map(PathBuf::from)
@@ -440,5 +471,43 @@ mod tests {
         );
         assert_eq!(event(AgentKind::Claude, "PreCompact", "{}"), None);
         assert_eq!(parse(AgentKind::Claude, None, "{}", 0), None);
+    }
+
+    #[test]
+    fn agy_hooks_report_prompts_tools_and_stops() {
+        let prompt = parse(
+            AgentKind::Agy,
+            Some("PreInvocation"),
+            r#"{"conversationId":"conv-42","lastUserInput":"fix fleet","cwd":"/repo"}"#,
+            10,
+        )
+        .expect("preinvocation report");
+        assert_eq!(prompt.kind, AgentKind::Agy);
+        assert_eq!(prompt.agent_session.as_deref(), Some("conv-42"));
+        assert_eq!(
+            prompt.event,
+            ReportEvent::Prompted {
+                prompt: "fix fleet".to_owned()
+            }
+        );
+
+        assert_eq!(
+            event(
+                AgentKind::Agy,
+                "Stop",
+                r#"{"terminationReason":"NO_TOOL_CALL","fullyIdle":true}"#
+            ),
+            Some(ReportEvent::Finished { message: None })
+        );
+        assert_eq!(
+            event(
+                AgentKind::Agy,
+                "Stop",
+                r#"{"terminationReason":"ERROR","error":"rate limited"}"#
+            ),
+            Some(ReportEvent::Failed {
+                message: Some("rate limited".to_owned())
+            })
+        );
     }
 }

@@ -26,22 +26,25 @@ pub struct AppSettings {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 #[serde(default)]
 pub struct ServerSettings {
-    /// Enable the embedded daemon's authenticated TCP listener (safe-off by default).
+    /// Enable the embedded daemon's Tailnet TCP listener (safe-off by default).
     pub enabled: bool,
-    /// Bind strictly to the local Tailscale IPv4 address when available,
-    /// falling back cleanly to `127.0.0.1` with a warning if Tailscale is down.
+    /// Bind strictly to the local Tailscale IPv4 address when available.
     pub listen_tailscale: bool,
     /// Explicit IP or `ip:port` bind override when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_addr: Option<String>,
-    /// TCP port for authenticated native Mux clients (default `4800`).
+    /// TCP port for native Mux clients (default `4800`).
     pub tcp_port: u16,
     /// Serve the embedded Android-first Mobile PWA gateway when `enabled` is true.
     pub web_enabled: bool,
     /// HTTP + WebSocket port for the Mobile PWA gateway (default `4801`).
     pub web_port: u16,
+    /// Require a bearer token even on private Tailscale connections (default `false`:
+    /// Tailnet peers are trusted by `WireGuard`; non-Tailnet binds always require a token).
+    pub require_token: bool,
 }
 
 impl Default for ServerSettings {
@@ -53,6 +56,7 @@ impl Default for ServerSettings {
             tcp_port: mux_hosts::DEFAULT_MUX_PORT,
             web_enabled: true,
             web_port: mux_hosts::DEFAULT_WEB_PORT,
+            require_token: false,
         }
     }
 }
@@ -61,10 +65,20 @@ impl Default for ServerSettings {
 pub struct ResolvedServerListeners {
     pub tcp_listen: Option<SocketAddr>,
     pub web_listen: Option<SocketAddr>,
+    pub require_auth_token: bool,
     pub warning: Option<String>,
 }
 
 impl ServerSettings {
+    /// Whether a bearer token must be enforced for the resolved bind IP.
+    /// Tailnet (`100.64.0.0/10` / `fd7a:115c:a1e0::/48`) and loopback binds
+    /// default to tokenless unless `require_token` is enabled; any LAN/wildcard
+    /// bind always requires a token.
+    #[must_use]
+    pub fn effective_require_token(&self, bind_ip: IpAddr) -> bool {
+        self.require_token || (!bind_ip.is_loopback() && !mux_hosts::is_tailscale_ip(bind_ip))
+    }
+
     /// Resolve the concrete TCP and Mobile PWA listener addresses for the
     /// embedded daemon, never failing even if Tailscale is down or `bind_addr`
     /// is malformed.
@@ -98,10 +112,14 @@ impl ServerSettings {
                 (ip, self.tcp_port)
             } else {
                 warnings.push(
-                    "Tailscale is unavailable; binding embedded server to 127.0.0.1 instead"
-                        .to_owned(),
+                    "Tailscale is not connected; waiting for Tailscale before listening".to_owned(),
                 );
-                (loopback, self.tcp_port)
+                return ResolvedServerListeners {
+                    tcp_listen: None,
+                    web_listen: None,
+                    require_auth_token: self.require_token,
+                    warning: Some(warnings.join("; ")),
+                };
             }
         } else {
             (loopback, self.tcp_port)
@@ -124,43 +142,51 @@ impl ServerSettings {
         ResolvedServerListeners {
             tcp_listen,
             web_listen,
+            require_auth_token: self.effective_require_token(bind_ip),
             warning,
         }
     }
 
     /// Resolve the displayable base URL (`http://<host>:<web_port>`) without any
-    /// secret token, preferring the live `server.json` listener when active.
+    /// secret token, preferring `MagicDNS` when available and never returning a
+    /// bogus `127.0.0.1` link when Tailnet sharing is requested.
     #[must_use]
     pub fn mobile_pwa_base_url(
         &self,
         metadata: Option<&mux_daemon::ServerMetadata>,
         tailscale_host: Option<&str>,
     ) -> Option<String> {
+        let ts_host = tailscale_host.map(str::trim).filter(|s| !s.is_empty());
         let (host, port) = if let Some(web_addr) = metadata.and_then(|meta| meta.web_listen) {
-            let host = if web_addr.ip().is_unspecified() {
-                tailscale_host
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("127.0.0.1")
-                    .to_owned()
+            if web_addr.ip().is_loopback() && self.listen_tailscale {
+                // Daemon is bound only to loopback; never pretend 127.0.0.1 works on a phone.
+                return None;
+            }
+            let host = if web_addr.ip().is_unspecified()
+                || (mux_hosts::is_tailscale_ip(web_addr.ip())
+                    && ts_host.is_some_and(|h| h.parse::<IpAddr>().is_err()))
+            {
+                ts_host.map_or_else(|| web_addr.ip().to_string(), str::to_owned)
             } else {
                 web_addr.ip().to_string()
             };
             (host, web_addr.port())
         } else if self.enabled && self.web_enabled {
-            let ts_ip = tailscale_host.and_then(|s| s.parse::<IpAddr>().ok());
-            let resolved = self.resolve_listeners(ts_ip);
-            let web_addr = resolved.web_listen?;
-            let host = if web_addr.ip().is_loopback() && self.listen_tailscale {
-                tailscale_host
+            if self.listen_tailscale
+                && self
+                    .bind_addr
+                    .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("127.0.0.1")
-                    .to_owned()
+                    .is_none_or(str::is_empty)
+            {
+                let host = ts_host?;
+                (host.to_owned(), self.web_port)
             } else {
-                web_addr.ip().to_string()
-            };
-            (host, web_addr.port())
+                let ts_ip = ts_host.and_then(|s| s.parse::<IpAddr>().ok());
+                let resolved = self.resolve_listeners(ts_ip);
+                let web_addr = resolved.web_listen?;
+                (web_addr.ip().to_string(), web_addr.port())
+            }
         } else {
             return None;
         };
@@ -168,23 +194,53 @@ impl ServerSettings {
         Some(format_http_origin(&host, port))
     }
 
-    /// Build the full Mobile PWA handoff URL (`http://<host>:<web_port>/#token=<token>`)
-    /// alongside a token-free display URL safe for logs and UI notices.
+    /// Whether the Mobile PWA URL requires appending `#token=<token>`.
+    #[must_use]
+    pub fn mobile_pwa_requires_token(&self, metadata: Option<&mux_daemon::ServerMetadata>) -> bool {
+        if self.require_token {
+            return true;
+        }
+        if let Some(web_addr) = metadata.and_then(|meta| meta.web_listen) {
+            return !web_addr.ip().is_loopback() && !mux_hosts::is_tailscale_ip(web_addr.ip());
+        }
+        if let Some(raw) = self
+            .bind_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ip = raw
+                .parse::<SocketAddr>()
+                .map(|s| s.ip())
+                .or_else(|_| raw.parse::<IpAddr>());
+            if let Ok(ip) = ip {
+                return !ip.is_loopback() && !mux_hosts::is_tailscale_ip(ip);
+            }
+        }
+        false
+    }
+
+    /// Build the full Mobile PWA handoff URL (`http://<host>:<web_port>` on
+    /// zero-token Tailnet, or `http://<host>:<web_port>/#token=<token>` when
+    /// token auth is active) alongside a token-free display URL.
     pub fn mobile_pwa_handoff_url(
         &self,
         metadata: Option<&mux_daemon::ServerMetadata>,
         tailscale_host: Option<&str>,
-        token: &str,
+        token: Option<&str>,
     ) -> Result<(String, String)> {
-        let token = token.trim();
-        if token.is_empty() {
-            bail!("server auth token is empty");
-        }
         let Some(base) = self.mobile_pwa_base_url(metadata, tailscale_host) else {
+            if self.enabled && self.web_enabled && self.listen_tailscale {
+                bail!("Tailscale not detected — connect Tailscale to get a phone link");
+            }
             bail!("enable tailnet server & mobile pwa in settings (⌘,) first");
         };
-        let full = format!("{base}/#token={token}");
-        Ok((full, base))
+        if let Some(raw_token) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            let full = format!("{base}/#token={raw_token}");
+            Ok((full, base))
+        } else {
+            Ok((base.clone(), base))
+        }
     }
 }
 
@@ -417,14 +473,8 @@ mod tests {
         assert!(on_tailscale.warning.is_none());
 
         let tailscale_down = cfg.resolve_listeners(None);
-        assert_eq!(
-            tailscale_down.tcp_listen,
-            Some("127.0.0.1:4800".parse().expect("addr"))
-        );
-        assert_eq!(
-            tailscale_down.web_listen,
-            Some("127.0.0.1:4801".parse().expect("addr"))
-        );
+        assert_eq!(tailscale_down.tcp_listen, None);
+        assert_eq!(tailscale_down.web_listen, None);
         assert!(tailscale_down.warning.is_some());
 
         cfg.bind_addr = Some("100.64.0.9:5100".to_owned());
@@ -437,7 +487,12 @@ mod tests {
             explicit_socket.web_listen,
             Some("100.64.0.9:4801".parse().expect("addr"))
         );
+        assert!(!explicit_socket.require_auth_token);
         assert!(explicit_socket.warning.is_none());
+
+        cfg.bind_addr = Some("0.0.0.0:5100".to_owned());
+        let wildcard_socket = cfg.resolve_listeners(None);
+        assert!(wildcard_socket.require_auth_token);
 
         cfg.bind_addr = Some("not-an-ip".to_owned());
         let bad_bind = cfg.resolve_listeners(None);
@@ -449,13 +504,13 @@ mod tests {
     }
 
     #[test]
-    fn mobile_pwa_handoff_url_prefers_live_metadata_and_redacts_display() {
-        let settings = ServerSettings::default();
-        assert!(
-            settings
-                .mobile_pwa_handoff_url(None, None, "tok123")
-                .is_err()
-        );
+    fn mobile_pwa_handoff_url_prefers_magic_dns_and_omits_token_on_tailnet() {
+        let mut settings = ServerSettings::default();
+        assert!(settings.mobile_pwa_handoff_url(None, None, None).is_err());
+
+        // Never return a 127.0.0.1 link for a phone when Tailscale is missing.
+        settings.enabled = true;
+        assert!(settings.mobile_pwa_base_url(None, None).is_none());
 
         let meta = mux_daemon::ServerMetadata {
             pid: 123,
@@ -464,11 +519,22 @@ mod tests {
             tcp_listen: Some("100.64.0.12:4800".parse().expect("tcp")),
             web_listen: Some("100.64.0.12:4801".parse().expect("web")),
         };
+        assert!(!settings.mobile_pwa_requires_token(Some(&meta)));
+
         let (full, display) = settings
-            .mobile_pwa_handoff_url(Some(&meta), None, "secret-token-abc")
-            .expect("handoff url");
-        assert_eq!(full, "http://100.64.0.12:4801/#token=secret-token-abc");
-        assert_eq!(display, "http://100.64.0.12:4801");
-        assert!(!display.contains("secret-token-abc"));
+            .mobile_pwa_handoff_url(Some(&meta), Some("mac-personal.tail123abc.ts.net"), None)
+            .expect("magicdns url");
+        assert_eq!(full, "http://mac-personal.tail123abc.ts.net:4801");
+        assert_eq!(display, "http://mac-personal.tail123abc.ts.net:4801");
+
+        let (full_with_tok, display_with_tok) = settings
+            .mobile_pwa_handoff_url(Some(&meta), None, Some("secret-token-abc"))
+            .expect("handoff url with token");
+        assert_eq!(
+            full_with_tok,
+            "http://100.64.0.12:4801/#token=secret-token-abc"
+        );
+        assert_eq!(display_with_tok, "http://100.64.0.12:4801");
+        assert!(!display_with_tok.contains("secret-token-abc"));
     }
 }

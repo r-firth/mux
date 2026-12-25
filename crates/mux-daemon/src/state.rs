@@ -653,6 +653,11 @@ impl DaemonState {
         Ok(())
     }
 
+    #[must_use]
+    pub fn pane_size(&self, pane_id: PaneId) -> Option<mux_terminal::TerminalSize> {
+        self.find_pane(pane_id).ok().map(|pane| pane.size())
+    }
+
     pub fn resize_pane(
         &self,
         pane_id: PaneId,

@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
     config.replay_bytes_per_pane = arguments.replay_bytes_per_pane;
     config.tcp_listen = tcp_listen;
     config.web_listen = arguments.web_listen;
+    config.require_auth_token = !arguments.listen_tailscale || auth_token.is_some();
     config.auth_token = auth_token;
 
     DaemonServer::new(config).run().await?;

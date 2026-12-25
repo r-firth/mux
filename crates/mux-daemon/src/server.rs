@@ -16,8 +16,8 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::auth::{
-    ServerMetadata, load_or_create_auth_token, load_or_create_host_id, local_host_info,
-    system_hostname, verify_token, write_server_metadata,
+    DesiredListeners, ServerMetadata, load_or_create_auth_token, load_or_create_host_id,
+    local_host_info, read_desired_listeners, system_hostname, verify_token, write_server_metadata,
 };
 use crate::staging::UploadManager;
 use crate::state::DaemonState;
@@ -40,6 +40,9 @@ const SAVE_EVERY_POLLS: u32 = 5;
 /// `TunnelData`, `TunnelClosed`).
 const TUNNEL_EVENT_QUEUE_CAPACITY: usize = 512;
 
+/// How often `<state_dir>/server-listeners.json` is checked for live listener updates.
+const LISTENER_RELOAD_POLL: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
@@ -48,6 +51,10 @@ pub struct DaemonConfig {
     pub tcp_listen: Option<SocketAddr>,
     pub web_listen: Option<SocketAddr>,
     pub auth_token: Option<String>,
+    /// When `false` and listeners are bound strictly to Tailscale/loopback IPs,
+    /// Tailnet peers can connect without a bearer token. Non-Tailnet/LAN binds
+    /// always enforce a bearer token regardless of this flag.
+    pub require_auth_token: bool,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -62,6 +69,7 @@ impl std::fmt::Debug for DaemonConfig {
                 "auth_token",
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("require_auth_token", &self.require_auth_token)
             .finish()
     }
 }
@@ -76,6 +84,7 @@ impl DaemonConfig {
             tcp_listen: None,
             web_listen: None,
             auth_token: None,
+            require_auth_token: true,
         }
     }
 }
@@ -120,56 +129,28 @@ impl DaemonServer {
         let unix_listener = UnixListener::bind(&self.config.socket_path)?;
         set_private_socket_permissions(&self.config.socket_path)?;
 
-        let needs_network_auth =
-            self.config.tcp_listen.is_some() || self.config.web_listen.is_some();
-        let network_token: Option<Arc<str>> = if needs_network_auth {
-            let token = load_or_create_auth_token(
-                &self.config.state_dir,
-                self.config.auth_token.as_deref(),
-            )?;
-            Some(Arc::from(token))
-        } else {
-            None
+        let initial_desired = DesiredListeners {
+            tcp_listen: self.config.tcp_listen,
+            web_listen: self.config.web_listen,
+            require_auth_token: self.config.require_auth_token,
         };
-
-        let (tcp_listener, bound_tcp_addr) = if let Some(addr) = self.config.tcp_listen {
-            let listener = TcpListener::bind(addr).await?;
-            let local_addr = listener.local_addr()?;
-            (Some(listener), Some(local_addr))
-        } else {
-            (None, None)
-        };
-
-        let (web_server, bound_web_addr) = if let Some(addr) = self.config.web_listen {
-            let web_config = WebServerConfig {
-                bind_addr: addr,
-                auth_token: network_token.as_deref().map(str::to_owned),
-            };
-            let backend = Arc::new(DaemonWebBackend::new(
-                Arc::clone(&self.state),
-                Some(addr.port()),
-            ));
-            let server = WebServer::bind(
-                web_config,
-                Arc::clone(&backend) as Arc<dyn mux_web::WebBackend>,
-            )
-            .await?;
-            let local_addr = server.local_addr();
-            backend.set_web_port(local_addr.port());
-            (Some(server), Some(local_addr))
-        } else {
-            (None, None)
-        };
+        let active_listeners = bind_and_spawn_network_servers(
+            &self.config.state_dir,
+            &initial_desired,
+            self.config.auth_token.as_deref(),
+            Arc::clone(&self.state),
+        )
+        .await?;
 
         let host_info = self.state.host_info();
         write_server_metadata(
             &self.config.state_dir,
             &ServerMetadata {
                 pid: std::process::id(),
-                host_id: host_info.host_id,
-                hostname: host_info.hostname,
-                tcp_listen: bound_tcp_addr,
-                web_listen: bound_web_addr,
+                host_id: host_info.host_id.clone(),
+                hostname: host_info.hostname.clone(),
+                tcp_listen: active_listeners.bound_tcp,
+                web_listen: active_listeners.bound_web,
             },
         )?;
 
@@ -180,17 +161,18 @@ impl DaemonServer {
 
         info!(
             socket = %self.config.socket_path.display(),
-            tcp = ?bound_tcp_addr,
-            web = ?bound_web_addr,
+            tcp = ?active_listeners.bound_tcp,
+            web = ?active_listeners.bound_web,
             "workspace daemon listening"
         );
 
         spawn_background_pollers(Arc::clone(&self.state));
-        spawn_network_servers(
-            web_server,
-            tcp_listener,
+        spawn_listener_supervisor(
+            self.config.state_dir.clone(),
+            self.config.auth_token.clone(),
             Arc::clone(&self.state),
-            network_token,
+            initial_desired,
+            active_listeners,
         );
 
         loop {
@@ -206,42 +188,265 @@ impl DaemonServer {
     }
 }
 
-fn spawn_network_servers(
-    web_server: Option<WebServer>,
-    tcp_listener: Option<TcpListener>,
+struct ActiveNetworkServers {
+    bound_tcp: Option<SocketAddr>,
+    bound_web: Option<SocketAddr>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ActiveNetworkServers {
+    fn stop(self) {
+        for task in self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn spawn_tcp_accept_task(
+    listener: TcpListener,
     state: Arc<DaemonState>,
     network_token: Option<Arc<str>>,
-) {
-    if let Some(web_server) = web_server {
-        tokio::spawn(async move {
-            if let Err(error) = web_server.serve().await {
-                warn!(%error, "embedded web gateway stopped");
-            }
-        });
-    }
-
-    if let Some(tcp_listener) = tcp_listener {
-        tokio::spawn(async move {
-            loop {
-                match tcp_listener.accept().await {
-                    Ok((stream, peer_addr)) => {
-                        let _ = stream.set_nodelay(true);
-                        let state = Arc::clone(&state);
-                        let token = network_token.clone();
-                        tokio::spawn(async move {
-                            if let Err(error) = handle_connection(stream, state, token).await {
-                                debug!(%peer_addr, %error, "TCP client connection ended");
-                            }
-                        });
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer_addr)) => {
+                    if network_token.is_none() && !is_tailnet_or_loopback(peer_addr.ip()) {
+                        warn!(
+                            %peer_addr,
+                            "rejecting non-tailnet TCP connection in tokenless tailnet mode"
+                        );
+                        continue;
                     }
-                    Err(error) => {
-                        warn!(%error, "TCP listener accept failed");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                    let _ = stream.set_nodelay(true);
+                    let state = Arc::clone(&state);
+                    let token = network_token.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = handle_connection(stream, state, token).await {
+                            debug!(%peer_addr, %error, "TCP client connection ended");
+                        }
+                    });
+                }
+                Err(error) => {
+                    warn!(%error, "TCP listener accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
-        });
+        }
+    })
+}
+
+fn spawn_web_serve_task(server: WebServer) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Err(error) = server.serve().await {
+            warn!(%error, "embedded web gateway stopped");
+        }
+    })
+}
+
+fn is_tailnet_or_loopback(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback() || mux_hosts::is_tailscale_ip(ip)
+}
+
+fn resolve_effective_network_token(
+    state_dir: &Path,
+    desired: &DesiredListeners,
+    explicit_token: Option<&str>,
+) -> io::Result<Option<Arc<str>>> {
+    let any_listener = desired.tcp_listen.is_some() || desired.web_listen.is_some();
+    if !any_listener {
+        return Ok(None);
     }
+    let all_private_tailnet = desired
+        .tcp_listen
+        .is_none_or(|addr| is_tailnet_or_loopback(addr.ip()))
+        && desired
+            .web_listen
+            .is_none_or(|addr| is_tailnet_or_loopback(addr.ip()));
+    let needs_token =
+        desired.require_auth_token || explicit_token.is_some() || !all_private_tailnet;
+    if !needs_token {
+        return Ok(None);
+    }
+    let token = load_or_create_auth_token(state_dir, explicit_token)?;
+    Ok(Some(Arc::from(token)))
+}
+
+async fn bind_and_spawn_network_servers(
+    state_dir: &Path,
+    desired: &DesiredListeners,
+    explicit_token: Option<&str>,
+    state: Arc<DaemonState>,
+) -> Result<ActiveNetworkServers, ServerError> {
+    let network_token = resolve_effective_network_token(state_dir, desired, explicit_token)?;
+
+    let mut tasks = Vec::new();
+    let ts_v6 = mux_hosts::detect_local_tailscale_ipv6();
+
+    let bound_tcp = if let Some(addr) = desired.tcp_listen {
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        tasks.push(spawn_tcp_accept_task(
+            listener,
+            Arc::clone(&state),
+            network_token.clone(),
+        ));
+        // Best-effort companion Tailscale IPv6 bind so MagicDNS AAAA connects immediately.
+        if addr.is_ipv4()
+            && mux_hosts::is_tailscale_ip(addr.ip())
+            && let Some(v6) = ts_v6
+        {
+            let v6_addr = SocketAddr::new(std::net::IpAddr::V6(v6), local_addr.port());
+            if let Ok(v6_listener) = TcpListener::bind(v6_addr).await {
+                tasks.push(spawn_tcp_accept_task(
+                    v6_listener,
+                    Arc::clone(&state),
+                    network_token.clone(),
+                ));
+            }
+        }
+        Some(local_addr)
+    } else {
+        None
+    };
+
+    let bound_web = if let Some(addr) = desired.web_listen {
+        let web_config = WebServerConfig {
+            bind_addr: addr,
+            auth_token: network_token.as_deref().map(str::to_owned),
+        };
+        let backend = Arc::new(DaemonWebBackend::new(Arc::clone(&state), Some(addr.port())));
+        let server = WebServer::bind(
+            web_config,
+            Arc::clone(&backend) as Arc<dyn mux_web::WebBackend>,
+        )
+        .await?;
+        let local_addr = server.local_addr();
+        backend.set_web_port(local_addr.port());
+        tasks.push(spawn_web_serve_task(server));
+        if addr.is_ipv4()
+            && mux_hosts::is_tailscale_ip(addr.ip())
+            && let Some(v6) = ts_v6
+        {
+            let v6_addr = SocketAddr::new(std::net::IpAddr::V6(v6), local_addr.port());
+            let v6_config = WebServerConfig {
+                bind_addr: v6_addr,
+                auth_token: network_token.as_deref().map(str::to_owned),
+            };
+            if let Ok(v6_server) = WebServer::bind(
+                v6_config,
+                Arc::clone(&backend) as Arc<dyn mux_web::WebBackend>,
+            )
+            .await
+            {
+                tasks.push(spawn_web_serve_task(v6_server));
+            }
+        }
+        Some(local_addr)
+    } else {
+        None
+    };
+
+    Ok(ActiveNetworkServers {
+        bound_tcp,
+        bound_web,
+        tasks,
+    })
+}
+
+fn spawn_listener_supervisor(
+    state_dir: PathBuf,
+    explicit_token: Option<String>,
+    state: Arc<DaemonState>,
+    mut current_desired: DesiredListeners,
+    mut active: ActiveNetworkServers,
+) {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(LISTENER_RELOAD_POLL);
+        // Consume the immediate initial tick so we only reload on change.
+        ticks.tick().await;
+        #[cfg(unix)]
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        loop {
+            #[cfg(unix)]
+            {
+                if let Some(signal) = sighup.as_mut() {
+                    tokio::select! {
+                        _ = ticks.tick() => {}
+                        _ = signal.recv() => {}
+                    }
+                } else {
+                    ticks.tick().await;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                ticks.tick().await;
+            }
+
+            let Ok(Some(next_desired)) = read_desired_listeners(&state_dir) else {
+                continue;
+            };
+            if next_desired == current_desired {
+                continue;
+            }
+            info!(
+                tcp = ?next_desired.tcp_listen,
+                web = ?next_desired.web_listen,
+                require_auth = next_desired.require_auth_token,
+                "reconfiguring daemon network listeners live"
+            );
+            active.stop();
+            // Give the kernel a brief moment to release previously bound sockets
+            // before rebinding the same port on a different address or mode.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            match bind_and_spawn_network_servers(
+                &state_dir,
+                &next_desired,
+                explicit_token.as_deref(),
+                Arc::clone(&state),
+            )
+            .await
+            {
+                Ok(rebound) => {
+                    let host_info = state.host_info();
+                    let _ = write_server_metadata(
+                        &state_dir,
+                        &ServerMetadata {
+                            pid: std::process::id(),
+                            host_id: host_info.host_id,
+                            hostname: host_info.hostname,
+                            tcp_listen: rebound.bound_tcp,
+                            web_listen: rebound.bound_web,
+                        },
+                    );
+                    current_desired = next_desired;
+                    active = rebound;
+                }
+                Err(error) => {
+                    warn!(%error, "live network listener reconfigure failed");
+                    let host_info = state.host_info();
+                    let _ = write_server_metadata(
+                        &state_dir,
+                        &ServerMetadata {
+                            pid: std::process::id(),
+                            host_id: host_info.host_id,
+                            hostname: host_info.hostname,
+                            tcp_listen: None,
+                            web_listen: None,
+                        },
+                    );
+                    current_desired = next_desired;
+                    active = ActiveNetworkServers {
+                        bound_tcp: None,
+                        bound_web: None,
+                        tasks: Vec::new(),
+                    };
+                }
+            }
+        }
+    });
 }
 
 fn spawn_background_pollers(state: Arc<DaemonState>) {

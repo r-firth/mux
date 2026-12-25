@@ -1,11 +1,18 @@
 // Mux Mobile PWA Service Worker — offline shell cache, network-only /api/
-const CACHE_NAME = "mux-pwa-shell-v1";
+const CACHE_NAME = "mux-pwa-shell-v6";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/styles.css",
+  "/ground.js",
+  "/ghostty_vt.js",
+  "/ghostty-vt.wasm",
   "/app.js",
   "/terminal.js",
+  "/blue-noise-64.bin",
+  "/glow.png",
+  "/fonts/JetBrainsMono-Regular.ttf",
+  "/fonts/JetBrainsMono-Bold.ttf",
   "/manifest.webmanifest",
   "/icon.svg",
   "/icon-192.png",

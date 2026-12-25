@@ -16,8 +16,8 @@ use mux_web::api::{
     API_VERSION, ActionResponse, AgentKind as WebAgentKind, ApproveRequest, AttachedPane,
     CreateSessionRequest, FleetAgentView, FleetEventKind, FleetNeed as WebFleetNeed, FleetResponse,
     FleetState as WebFleetState, HostInfoResponse, HostPeerView, HostsResponse, ListeningPortView,
-    PaneSummary, PaneTextResponse, PromptRequest, SessionSummary, TabInk, TabSummary,
-    WorkspaceActionKind,
+    PaneReplayResponse, PaneSummary, PaneTextResponse, PromptRequest, SessionSummary, TabInk,
+    TabSummary, WorkspaceActionKind,
 };
 use mux_web::crypto::base64_encode;
 use mux_web::{BackendError, BackendEvent, BoxFuture, WebBackend};
@@ -37,6 +37,9 @@ pub struct DaemonWebBackend {
     web_port: Arc<AtomicU16>,
     events: broadcast::Sender<BackendEvent>,
     bridge_task: Option<JoinHandle<()>>,
+    /// Desktop pane sizes saved before a mobile client shrinks a pane so the
+    /// daemon can restore the desktop PTY dimensions on mobile detach/close.
+    saved_desktop_sizes: parking_lot::Mutex<HashMap<PaneId, TerminalSize>>,
 }
 
 impl DaemonWebBackend {
@@ -56,6 +59,7 @@ impl DaemonWebBackend {
             web_port: Arc::new(AtomicU16::new(web_port.unwrap_or(0))),
             events,
             bridge_task,
+            saved_desktop_sizes: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -351,6 +355,12 @@ impl WebBackend for DaemonWebBackend {
         let pane_id = pane_id.to_owned();
         Box::pin(async move {
             let parsed = parse_pane_id(&pane_id)?;
+            if let Some(previous) = self.state.pane_size(parsed) {
+                self.saved_desktop_sizes
+                    .lock()
+                    .entry(parsed)
+                    .or_insert(previous);
+            }
             let size = TerminalSize {
                 cols,
                 rows,
@@ -360,6 +370,17 @@ impl WebBackend for DaemonWebBackend {
             self.state
                 .resize_pane(parsed, size)
                 .map_err(map_remote_error)
+        })
+    }
+
+    fn detach_pane(&self, pane_id: &str) -> BoxFuture<'_, Result<(), BackendError>> {
+        let pane_id = pane_id.to_owned();
+        Box::pin(async move {
+            let parsed = parse_pane_id(&pane_id)?;
+            if let Some(desktop_size) = self.saved_desktop_sizes.lock().remove(&parsed) {
+                let _ = self.state.resize_pane(parsed, desktop_size);
+            }
+            Ok(())
         })
     }
 
@@ -546,6 +567,47 @@ impl WebBackend for DaemonWebBackend {
                 pane_id: pane_id_str,
                 lines: line_vec,
                 text,
+            })
+        })
+    }
+
+    fn pane_replay(
+        &self,
+        pane_id: &str,
+    ) -> BoxFuture<'_, Result<PaneReplayResponse, BackendError>> {
+        let pane_id_str = pane_id.to_owned();
+        Box::pin(async move {
+            let parsed = parse_pane_id(&pane_id_str)?;
+            let session_id = self
+                .state
+                .session_id_for_pane(parsed)
+                .map_err(map_remote_error)?;
+            let (attachment, _) = self
+                .state
+                .prepare_attach(&SessionSelector::Id(session_id), AttachMode::VtReplay)
+                .map_err(map_remote_error)?;
+            let pane_att = attachment
+                .panes
+                .into_iter()
+                .find(|pane| pane.pane_id == parsed)
+                .ok_or_else(|| BackendError::NotFound(format!("pane not found: {pane_id_str}")))?;
+            let size = self.state.pane_size(parsed).unwrap_or(TerminalSize {
+                cols: 80,
+                rows: 24,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            });
+            let replay_bytes: Vec<u8> = pane_att
+                .terminal
+                .replay
+                .into_iter()
+                .flat_map(|chunk| chunk.bytes)
+                .collect();
+            Ok(PaneReplayResponse {
+                pane_id: pane_id_str,
+                cols: size.cols,
+                rows: size.rows,
+                replay_b64: base64_encode(&replay_bytes),
             })
         })
     }
@@ -821,6 +883,7 @@ const fn map_agent_kind(kind: mux_fleet::AgentKind) -> WebAgentKind {
         mux_fleet::AgentKind::Aider => WebAgentKind::Aider,
         mux_fleet::AgentKind::Goose => WebAgentKind::Goose,
         mux_fleet::AgentKind::Droid => WebAgentKind::Droid,
+        mux_fleet::AgentKind::Agy => WebAgentKind::Agy,
     }
 }
 
